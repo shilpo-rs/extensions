@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 const GEOCODE_REQUEST: &str = "weather-geocode";
 const IP_GEOCODE_REQUEST: &str = "weather-ip-geocode";
 const FORECAST_REQUEST: &str = "weather-forecast";
+const AIR_QUALITY_REQUEST: &str = "weather-air-quality";
+
+const HOURLY_HOURS: usize = 8;
+const DAILY_DAYS: usize = 6;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -96,6 +100,49 @@ struct WeatherSnapshot {
     unit: String,
     weather_code: i32,
     is_day: bool,
+    apparent_temperature: Option<f64>,
+    humidity: Option<f64>,
+    wind_speed: Option<f64>,
+    precipitation_probability: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct HourlyEntry {
+    label: String,
+    temperature: f64,
+    weather_code: i32,
+    precipitation_probability: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DailyEntry {
+    label: String,
+    is_today: bool,
+    high: f64,
+    low: f64,
+    weather_code: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AirQualityInfo {
+    us_aqi: i32,
+}
+
+impl AirQualityInfo {
+    fn category(self) -> &'static str {
+        match self.us_aqi {
+            0..=50 => "Good",
+            51..=100 => "Moderate",
+            101..=150 => "Unhealthy for sensitive groups",
+            151..=200 => "Unhealthy",
+            201..=300 => "Very unhealthy",
+            _ => "Hazardous",
+        }
+    }
+
+    fn is_unhealthy(self) -> bool {
+        self.us_aqi > 100
+    }
 }
 
 #[derive(Default)]
@@ -103,11 +150,16 @@ struct WeatherState {
     settings: WeatherSettings,
     location: Option<Location>,
     snapshot: Option<WeatherSnapshot>,
+    hourly: Vec<HourlyEntry>,
+    daily: Vec<DailyEntry>,
+    air_quality: Option<AirQualityInfo>,
+    air_quality_error: Option<String>,
     loading: bool,
     error: Option<String>,
     minutes_since_refresh: u32,
     request_serial: u64,
     active_request: Option<(String, RequestKind)>,
+    active_air_quality_request: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -180,7 +232,25 @@ impl WeatherState {
                 contribution_id,
                 event_id,
                 ..
-            } if contribution_id == "bar" && event_id == "refresh" => self.start_refresh(),
+            } if (contribution_id == "bar" || contribution_id == "weather-menu")
+                && event_id == "refresh" =>
+            {
+                self.start_refresh()
+            }
+            // Opening the card is a natural moment to check for stale data -- the periodic
+            // minute timer already does the same staleness check, this just gives the user an
+            // immediate, opportunistic refresh instead of making them wait for the next tick
+            // or reach for the refresh button themselves.
+            Event::BarMenuOpened { contribution_id } if contribution_id == "weather-menu" => {
+                if !self.loading
+                    && (self.snapshot.is_none()
+                        || self.minutes_since_refresh >= self.settings.refresh_minutes)
+                {
+                    self.start_refresh()
+                } else {
+                    Vec::new()
+                }
+            }
             _ => Vec::new(),
         }
     }
@@ -229,13 +299,25 @@ impl WeatherState {
         let Some(location) = &self.location else {
             return Vec::new();
         };
-        let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code,is_day&forecast_days=1&timezone=auto&temperature_unit={}",
+        let forecast_url = format!(
+            "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}\
+             &current=temperature_2m,weather_code,is_day,apparent_temperature,relative_humidity_2m,wind_speed_10m\
+             &hourly=temperature_2m,weather_code,precipitation_probability\
+             &daily=temperature_2m_max,temperature_2m_min,weather_code\
+             &forecast_days={}&timezone=auto&temperature_unit={}",
             location.latitude,
             location.longitude,
+            DAILY_DAYS,
             self.settings.temperature_unit.query_value()
         );
-        vec![self.http_request(RequestKind::Forecast, FORECAST_REQUEST, url)]
+        let aqi_url = format!(
+            "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={:.4}&longitude={:.4}&current=us_aqi",
+            location.latitude, location.longitude
+        );
+        vec![
+            self.http_request(RequestKind::Forecast, FORECAST_REQUEST, forecast_url),
+            self.air_quality_request(aqi_url),
+        ]
     }
 
     fn handle_http_response(
@@ -245,6 +327,9 @@ impl WeatherState {
         body: &str,
         transport_error: Option<String>,
     ) -> Vec<Value> {
+        if self.active_air_quality_request.as_deref() == Some(request_id) {
+            return self.handle_air_quality_response(status, body, transport_error);
+        }
         let Some((active_id, request_kind)) = self.active_request.as_ref() else {
             return Vec::new();
         };
@@ -279,8 +364,10 @@ impl WeatherState {
                 Err(_error) => self.refresh_manual_or_fallback(),
             },
             RequestKind::Forecast => match parse_forecast(body, self.settings.temperature_unit) {
-                Ok(snapshot) => {
-                    self.snapshot = Some(snapshot);
+                Ok(parsed) => {
+                    self.snapshot = Some(parsed.snapshot);
+                    self.hourly = parsed.hourly;
+                    self.daily = parsed.daily;
                     self.error = None;
                     self.minutes_since_refresh = 0;
                     vec![invalidate_bar()]
@@ -288,6 +375,43 @@ impl WeatherState {
                 Err(error) => self.fail(error),
             },
         }
+    }
+
+    /// Air quality is fetched from a separate host/request than the main forecast and is
+    /// tracked in its own slot (`active_air_quality_request`/`air_quality_error`) entirely
+    /// independent of `self.error`/`self.loading` -- a failed or missing AQI reading must
+    /// never block or blank out the rest of the card, which has everything it needs already.
+    fn handle_air_quality_response(
+        &mut self,
+        status: Option<u16>,
+        body: &str,
+        transport_error: Option<String>,
+    ) -> Vec<Value> {
+        self.active_air_quality_request = None;
+        if let Some(error) = transport_error {
+            self.air_quality = None;
+            self.air_quality_error = Some(error);
+            return vec![invalidate_bar()];
+        }
+        if !status.is_some_and(|status| (200..300).contains(&status)) {
+            self.air_quality = None;
+            self.air_quality_error = Some(format!(
+                "air quality provider returned status {}",
+                status.unwrap_or(0)
+            ));
+            return vec![invalidate_bar()];
+        }
+        match parse_air_quality(body) {
+            Ok(info) => {
+                self.air_quality = Some(info);
+                self.air_quality_error = None;
+            }
+            Err(error) => {
+                self.air_quality = None;
+                self.air_quality_error = Some(error);
+            }
+        }
+        vec![invalidate_bar()]
     }
 
     fn http_request(&mut self, kind: RequestKind, prefix: &str, url: String) -> Value {
@@ -298,12 +422,20 @@ impl WeatherState {
         http_request(&request_id, url)
     }
 
+    fn air_quality_request(&mut self, url: String) -> Value {
+        self.request_serial = self.request_serial.wrapping_add(1);
+        let request_id = format!("{AIR_QUALITY_REQUEST}-{}", self.request_serial);
+        self.active_air_quality_request = Some(request_id.clone());
+        self.air_quality_error = None;
+        http_request(&request_id, url)
+    }
+
     fn fail(&mut self, error: String) -> Vec<Value> {
         self.error = Some(error);
         vec![invalidate_bar()]
     }
 
-    fn view(&self) -> Value {
+    fn pill_view(&self) -> Value {
         let (icon, temperature, condition) = if let Some(snapshot) = &self.snapshot {
             (
                 weather_icon(snapshot.weather_code, snapshot.is_day),
@@ -391,6 +523,341 @@ impl WeatherState {
             }
         })
     }
+
+    /// Builds the `weather-menu` bar-menu card. Unlike `pill_view`, this always renders full
+    /// prose rather than a single-icon fallback: a card is somewhere someone actually reads
+    /// text, so failures get an actual reason instead of a generic glyph.
+    fn card_view(&self) -> Value {
+        let root = if self.loading && self.snapshot.is_none() {
+            Self::card_loading_state()
+        } else if let (true, Some(error)) = (self.snapshot.is_none(), &self.error) {
+            Self::card_error_state(error)
+        } else if let Some(snapshot) = &self.snapshot {
+            let mut children = vec![self.card_hero(snapshot)];
+            if !self.hourly.is_empty() {
+                children.push(section_label("HOURLY FORECAST"));
+                children.push(self.card_hourly_strip());
+            }
+            if !self.daily.is_empty() {
+                children.push(section_label(&format!("{DAILY_DAYS}-DAY FORECAST")));
+                children.push(self.card_daily_list());
+            }
+            children.push(section_label("DETAILS"));
+            children.push(self.card_details_grid(snapshot));
+            children.push(divider());
+            children.push(self.card_air_quality());
+            children.push(divider());
+            children.push(self.card_footer());
+            json!({
+                "kind": "container",
+                "direction": "column",
+                "children": children,
+                "gap": 14.0,
+                "align_items": "stretch",
+                "style": { "width": 320.0, "padding": 16.0 }
+            })
+        } else {
+            Self::card_error_state("Set a weather location")
+        };
+        json!({ "root": root })
+    }
+
+    fn card_loading_state() -> Value {
+        json!({
+            "kind": "container",
+            "direction": "column",
+            "align_items": "center",
+            "justify_content": "center",
+            "gap": 10.0,
+            "style": { "width": 320.0, "padding": 32.0 },
+            "children": [
+                { "kind": "loading_indicator", "size": 32.0, "style": { "color": "on_surface_variant" } },
+                text_node("Loading weather…", 13.0, false, "on_surface_variant")
+            ]
+        })
+    }
+
+    fn card_error_state(error: &str) -> Value {
+        let mut children = vec![
+            icon_node("warning", 28.0, "error"),
+            text_node(error, 13.0, false, "on_surface_variant"),
+        ];
+        if error == "Set a weather location" {
+            children.push(text_node(
+                "Add one in the Weather settings.",
+                12.0,
+                false,
+                "on_surface_variant",
+            ));
+        }
+        children.push(json!({
+            "kind": "icon_button",
+            "icon_name": "refresh",
+            "event_id": "refresh",
+            "style": { "color": "on_surface_variant" }
+        }));
+        json!({
+            "kind": "container",
+            "direction": "column",
+            "align_items": "center",
+            "justify_content": "center",
+            "gap": 8.0,
+            "style": { "width": 320.0, "padding": 32.0 },
+            "children": children
+        })
+    }
+
+    fn card_hero(&self, snapshot: &WeatherSnapshot) -> Value {
+        let icon = weather_icon(snapshot.weather_code, snapshot.is_day);
+        let temperature = format_temp(snapshot.temperature, &snapshot.unit);
+        let condition = weather_description(snapshot.weather_code);
+        let today_range = self.daily.first().map(|day| {
+            format!(
+                "H:{} L:{}",
+                format_temp(day.high, &snapshot.unit),
+                format_temp(day.low, &snapshot.unit)
+            )
+        });
+
+        let mut text_column = vec![
+            text_node(&temperature, 36.0, true, "on_surface"),
+            text_node(condition, 13.0, false, "on_surface_variant"),
+        ];
+        if let Some(range) = today_range {
+            text_column.push(text_node(&range, 12.0, false, "on_surface_variant"));
+        }
+
+        json!({
+            "kind": "container",
+            "direction": "row",
+            "align_items": "center",
+            "gap": 12.0,
+            "children": [
+                {
+                    "kind": "container",
+                    "direction": "row",
+                    "align_items": "center",
+                    "justify_content": "center",
+                    "style": {
+                        "width": 64.0,
+                        "height": 64.0,
+                        "corner_radius": 32.0,
+                        "background": "primary"
+                    },
+                    "children": [icon_node(icon, 32.0, "on_primary")]
+                },
+                {
+                    "kind": "container",
+                    "direction": "column",
+                    "gap": 2.0,
+                    "style": { "flex_grow": 1.0 },
+                    "children": text_column
+                },
+                {
+                    "kind": "icon_button",
+                    "icon_name": "refresh",
+                    "event_id": "refresh",
+                    "style": { "color": "on_surface_variant" }
+                }
+            ]
+        })
+    }
+
+    fn card_hourly_strip(&self) -> Value {
+        let tiles: Vec<Value> = self
+            .hourly
+            .iter()
+            .map(|hour| {
+                let mut children = vec![
+                    text_node(&hour.label, 11.0, false, "on_surface_variant"),
+                    icon_node(weather_icon(hour.weather_code, true), 20.0, "on_surface"),
+                    text_node(&format!("{:.0}°", hour.temperature), 13.0, true, "on_surface"),
+                ];
+                if let Some(chance) = hour.precipitation_probability
+                    && chance > 0.0
+                {
+                    children.push(text_node(&format!("{chance:.0}%"), 10.0, false, "primary"));
+                }
+                json!({
+                    "kind": "container",
+                    "direction": "column",
+                    "align_items": "center",
+                    "gap": 4.0,
+                    "style": {
+                        "width": 48.0,
+                        "padding": 8.0,
+                        "corner_radius": 12.0,
+                        "background": "surface_container"
+                    },
+                    "children": children
+                })
+            })
+            .collect();
+        json!({
+            "kind": "container",
+            "direction": "row",
+            "gap": 6.0,
+            "style": { "width": 288.0, "overflow": "scroll" },
+            "children": tiles
+        })
+    }
+
+    fn card_daily_list(&self) -> Value {
+        let week_high = self
+            .daily
+            .iter()
+            .fold(f64::MIN, |max, day| max.max(day.high));
+        let week_low = self
+            .daily
+            .iter()
+            .fold(f64::MAX, |min, day| min.min(day.low));
+        let span = (week_high - week_low).max(1.0);
+        let unit = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.unit.as_str())
+            .unwrap_or("°");
+
+        let rows: Vec<Value> = self
+            .daily
+            .iter()
+            .map(|day| {
+                let fill = ((day.high - week_low) / span).clamp(0.05, 1.0) as f32;
+                json!({
+                    "kind": "container",
+                    "direction": "row",
+                    "align_items": "center",
+                    "gap": 8.0,
+                    "children": [
+                        text_node(
+                            &day.label,
+                            13.0,
+                            day.is_today,
+                            if day.is_today { "on_surface" } else { "on_surface_variant" }
+                        ),
+                        icon_node(weather_icon(day.weather_code, true), 18.0, "on_surface_variant"),
+                        {
+                            "kind": "progress",
+                            "value": fill,
+                            "style": {
+                                "flex_grow": 1.0,
+                                "height": 6.0,
+                                "corner_radius": 3.0,
+                                "background": "surface_container",
+                                "color": "primary"
+                            }
+                        },
+                        text_node(&format_temp(day.low, unit), 12.0, false, "on_surface_variant"),
+                        text_node(&format_temp(day.high, unit), 13.0, true, "on_surface")
+                    ]
+                })
+            })
+            .collect();
+        json!({
+            "kind": "container",
+            "direction": "column",
+            "gap": 8.0,
+            "children": rows
+        })
+    }
+
+    fn card_details_grid(&self, snapshot: &WeatherSnapshot) -> Value {
+        let mut tiles = Vec::new();
+        if let Some(feels_like) = snapshot.apparent_temperature {
+            tiles.push(detail_tile(
+                "thermostat",
+                "Feels like",
+                &format_temp(feels_like, &snapshot.unit),
+            ));
+        }
+        if let Some(humidity) = snapshot.humidity {
+            tiles.push(detail_tile("water_drop", "Humidity", &format!("{humidity:.0}%")));
+        }
+        if let Some(wind) = snapshot.wind_speed {
+            tiles.push(detail_tile("air", "Wind", &format!("{wind:.0} km/h")));
+        }
+        if let Some(chance) = snapshot.precipitation_probability {
+            tiles.push(detail_tile("umbrella", "Rain chance", &format!("{chance:.0}%")));
+        }
+        json!({
+            "kind": "container",
+            "direction": "grid",
+            "columns": 2,
+            "gap": 8.0,
+            "children": tiles
+        })
+    }
+
+    /// Always returns a section (never `None`) so the card's height doesn't jump once the
+    /// air-quality request -- independent of, and typically a little slower than, the main
+    /// forecast fetch -- actually resolves. A card that grows out from under itself moments
+    /// after opening reads as broken, not "progressively loading".
+    fn card_air_quality(&self) -> Value {
+        let (status, status_color, fill, fill_color) = if let Some(info) = &self.air_quality {
+            let color = if info.is_unhealthy() { "error" } else { "on_surface_variant" };
+            let fill_color = if info.is_unhealthy() { "error" } else { "primary" };
+            (
+                format!("{} · {}", info.us_aqi, info.category()),
+                color,
+                (info.us_aqi as f32 / 300.0).clamp(0.02, 1.0),
+                fill_color,
+            )
+        } else if self.air_quality_error.is_some() {
+            ("Unavailable".to_owned(), "on_surface_variant", 0.0, "surface_container")
+        } else {
+            ("Checking…".to_owned(), "on_surface_variant", 0.0, "surface_container")
+        };
+        json!({
+            "kind": "container",
+            "direction": "column",
+            "gap": 8.0,
+            "children": [
+                {
+                    "kind": "container",
+                    "direction": "row",
+                    "align_items": "center",
+                    "justify_content": "space_between",
+                    "children": [
+                        {
+                            "kind": "container",
+                            "direction": "row",
+                            "align_items": "center",
+                            "gap": 6.0,
+                            "children": [
+                                icon_node("air", 16.0, "on_surface_variant"),
+                                text_node("Air Quality", 13.0, false, "on_surface")
+                            ]
+                        },
+                        text_node(&status, 13.0, false, status_color)
+                    ]
+                },
+                {
+                    "kind": "progress",
+                    "value": fill,
+                    "style": {
+                        "height": 6.0,
+                        "corner_radius": 3.0,
+                        "background": "surface_container",
+                        "color": fill_color
+                    }
+                }
+            ]
+        })
+    }
+
+    fn card_footer(&self) -> Value {
+        let label = if self.minutes_since_refresh == 0 {
+            "Updated just now".to_owned()
+        } else {
+            format!("Updated {} min ago", self.minutes_since_refresh)
+        };
+        json!({
+            "kind": "container",
+            "direction": "row",
+            "justify_content": "center",
+            "children": [text_node(&label, 11.0, false, "on_surface_variant")]
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -428,6 +895,13 @@ enum Event {
         contribution_id: String,
         event_id: String,
     },
+    BarMenuOpened {
+        contribution_id: String,
+    },
+    BarMenuClosed {
+        #[allow(dead_code)]
+        contribution_id: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -449,6 +923,10 @@ struct ForecastResponse {
     current: CurrentWeather,
     #[serde(default)]
     current_units: CurrentUnits,
+    #[serde(default)]
+    hourly: Option<HourlyBlock>,
+    #[serde(default)]
+    daily: Option<DailyBlock>,
 }
 
 #[derive(Deserialize)]
@@ -456,11 +934,43 @@ struct CurrentWeather {
     temperature_2m: f64,
     weather_code: i32,
     is_day: i32,
+    #[serde(default)]
+    apparent_temperature: Option<f64>,
+    #[serde(default)]
+    relative_humidity_2m: Option<f64>,
+    #[serde(default)]
+    wind_speed_10m: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
 struct CurrentUnits {
     temperature_2m: Option<String>,
+}
+
+/// Open-Meteo returns each forecast block as parallel arrays (one array per field, all the
+/// same length, indexed by hour/day) rather than an array of per-hour/per-day objects.
+#[derive(Default, Deserialize)]
+struct HourlyBlock {
+    #[serde(default)]
+    time: Vec<String>,
+    #[serde(default)]
+    temperature_2m: Vec<f64>,
+    #[serde(default)]
+    weather_code: Vec<i32>,
+    #[serde(default)]
+    precipitation_probability: Vec<f64>,
+}
+
+#[derive(Default, Deserialize)]
+struct DailyBlock {
+    #[serde(default)]
+    time: Vec<String>,
+    #[serde(default)]
+    temperature_2m_max: Vec<f64>,
+    #[serde(default)]
+    temperature_2m_min: Vec<f64>,
+    #[serde(default)]
+    weather_code: Vec<i32>,
 }
 
 fn parse_location(body: &str) -> Result<Location, String> {
@@ -500,10 +1010,23 @@ fn parse_ip_location(body: &str) -> Result<Location, String> {
     })
 }
 
-fn parse_forecast(body: &str, unit: TemperatureUnit) -> Result<WeatherSnapshot, String> {
+struct ParsedForecast {
+    snapshot: WeatherSnapshot,
+    hourly: Vec<HourlyEntry>,
+    daily: Vec<DailyEntry>,
+}
+
+fn parse_forecast(body: &str, unit: TemperatureUnit) -> Result<ParsedForecast, String> {
     let response: ForecastResponse = serde_json::from_str(body)
         .map_err(|error| format!("invalid forecast response: {error}"))?;
-    Ok(WeatherSnapshot {
+
+    let precipitation_probability = response
+        .hourly
+        .as_ref()
+        .and_then(|hourly| hourly.precipitation_probability.first())
+        .copied();
+
+    let snapshot = WeatherSnapshot {
         temperature: response.current.temperature_2m,
         unit: response
             .current_units
@@ -511,6 +1034,130 @@ fn parse_forecast(body: &str, unit: TemperatureUnit) -> Result<WeatherSnapshot, 
             .unwrap_or_else(|| unit.fallback_symbol().into()),
         weather_code: response.current.weather_code,
         is_day: response.current.is_day != 0,
+        apparent_temperature: response.current.apparent_temperature,
+        humidity: response.current.relative_humidity_2m,
+        wind_speed: response.current.wind_speed_10m,
+        precipitation_probability,
+    };
+
+    let hourly = response
+        .hourly
+        .map(|block| {
+            block
+                .time
+                .iter()
+                .zip(block.temperature_2m.iter())
+                .zip(block.weather_code.iter())
+                .enumerate()
+                .take(HOURLY_HOURS)
+                .map(|(index, ((time, temperature), weather_code))| HourlyEntry {
+                    label: hour_label(time, index == 0),
+                    temperature: *temperature,
+                    weather_code: *weather_code,
+                    precipitation_probability: block.precipitation_probability.get(index).copied(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let daily = response
+        .daily
+        .map(|block| {
+            block
+                .time
+                .iter()
+                .zip(block.temperature_2m_max.iter())
+                .zip(block.temperature_2m_min.iter())
+                .zip(block.weather_code.iter())
+                .enumerate()
+                .take(DAILY_DAYS)
+                .map(|(index, (((date, high), low), weather_code))| DailyEntry {
+                    label: if index == 0 {
+                        "Today".to_owned()
+                    } else {
+                        weekday_abbrev(date)
+                    },
+                    is_today: index == 0,
+                    high: *high,
+                    low: *low,
+                    weather_code: *weather_code,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ParsedForecast {
+        snapshot,
+        hourly,
+        daily,
+    })
+}
+
+/// Formats an Open-Meteo hourly timestamp (`"2026-08-22T14:00"`, always this exact shape
+/// once `timezone=auto` is set) as a short 12-hour label, e.g. `"2 PM"`. The first entry is
+/// always the current hour, shown as "Now" to match how every reference weather app labels it.
+fn hour_label(timestamp: &str, is_first: bool) -> String {
+    if is_first {
+        return "Now".to_owned();
+    }
+    let Some(hour_str) = timestamp.get(11..13) else {
+        return timestamp.to_owned();
+    };
+    let Ok(hour) = hour_str.parse::<u32>() else {
+        return timestamp.to_owned();
+    };
+    let period = if hour < 12 { "AM" } else { "PM" };
+    let hour12 = match hour % 12 {
+        0 => 12,
+        other => other,
+    };
+    format!("{hour12} {period}")
+}
+
+/// Computes the weekday name for an Open-Meteo date (`"2026-08-22"`) using Sakamoto's
+/// algorithm -- no calendar/date-time dependency needed for a lookup this small.
+fn weekday_abbrev(date: &str) -> String {
+    const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let parts: Vec<&str> = date.split('-').collect();
+    let (Some(year), Some(month), Some(day)) = (
+        parts.first().and_then(|value| value.parse::<i32>().ok()),
+        parts.get(1).and_then(|value| value.parse::<i32>().ok()),
+        parts.get(2).and_then(|value| value.parse::<i32>().ok()),
+    ) else {
+        return date.to_owned();
+    };
+    let adjusted_year = if month < 3 { year - 1 } else { year };
+    let weekday = (adjusted_year
+        + adjusted_year / 4
+        - adjusted_year / 100
+        + adjusted_year / 400
+        + OFFSETS[(month - 1) as usize]
+        + day)
+        .rem_euclid(7);
+    NAMES[weekday as usize].to_owned()
+}
+
+#[derive(Deserialize)]
+struct AirQualityResponse {
+    current: AirQualityCurrent,
+}
+
+#[derive(Deserialize)]
+struct AirQualityCurrent {
+    #[serde(default)]
+    us_aqi: Option<f64>,
+}
+
+fn parse_air_quality(body: &str) -> Result<AirQualityInfo, String> {
+    let response: AirQualityResponse = serde_json::from_str(body)
+        .map_err(|error| format!("invalid air quality response: {error}"))?;
+    let us_aqi = response
+        .current
+        .us_aqi
+        .ok_or_else(|| "air quality unavailable for this location".to_owned())?;
+    Ok(AirQualityInfo {
+        us_aqi: us_aqi.round() as i32,
     })
 }
 
@@ -589,6 +1236,59 @@ fn weather_description(code: i32) -> &'static str {
     }
 }
 
+fn format_temp(value: f64, unit: &str) -> String {
+    format!("{value:.0}{unit}")
+}
+
+fn text_node(content: &str, size: f32, bold: bool, color: &str) -> Value {
+    json!({
+        "kind": "text",
+        "content": content,
+        "font_size": size,
+        "bold": bold,
+        "style": { "color": color }
+    })
+}
+
+fn icon_node(name: &str, size: f32, color: &str) -> Value {
+    json!({
+        "kind": "icon",
+        "name": name,
+        "size": size,
+        "style": { "color": color }
+    })
+}
+
+fn section_label(label: &str) -> Value {
+    text_node(label, 11.0, true, "on_surface_variant")
+}
+
+fn divider() -> Value {
+    json!({ "kind": "divider" })
+}
+
+fn detail_tile(icon: &str, label: &str, value: &str) -> Value {
+    json!({
+        "kind": "container",
+        "direction": "column",
+        "gap": 4.0,
+        "style": { "padding": 12.0, "corner_radius": 12.0, "background": "surface_container" },
+        "children": [
+            {
+                "kind": "container",
+                "direction": "row",
+                "align_items": "center",
+                "gap": 4.0,
+                "children": [
+                    icon_node(icon, 14.0, "on_surface_variant"),
+                    text_node(label, 11.0, false, "on_surface_variant")
+                ]
+            },
+            text_node(value, 15.0, true, "on_surface")
+        ]
+    })
+}
+
 #[cfg(target_arch = "wasm32")]
 mod guest {
     use super::{Event, WeatherState};
@@ -644,6 +1344,12 @@ mod guest {
             events::ExtensionEvent::Input(e) => Some(Event::Input {
                 contribution_id: e.contribution_id,
                 event_id: e.event_id,
+            }),
+            events::ExtensionEvent::BarMenuOpened(e) => Some(Event::BarMenuOpened {
+                contribution_id: e.contribution_id,
+            }),
+            events::ExtensionEvent::BarMenuClosed(e) => Some(Event::BarMenuClosed {
+                contribution_id: e.contribution_id,
             }),
             _ => None,
         }
@@ -722,7 +1428,14 @@ mod guest {
             max_width: None,
             min_height: None,
             max_height: None,
-            overflow: None,
+            overflow: value.get("overflow").and_then(Value::as_str).and_then(|name| {
+                match name {
+                    "visible" => Some(view::Overflow::Visible),
+                    "hidden" => Some(view::Overflow::Hidden),
+                    "scroll" => Some(view::Overflow::Scroll),
+                    _ => None,
+                }
+            }),
         })
     }
 
@@ -763,6 +1476,9 @@ mod guest {
                 let direction = match value.get("direction").and_then(Value::as_str) {
                     Some("column") => view::ContainerDirection::Column,
                     Some("stack") => view::ContainerDirection::Stack,
+                    Some("grid") => view::ContainerDirection::Grid(
+                        value.get("columns").and_then(Value::as_u64).unwrap_or(2) as u16,
+                    ),
                     _ => view::ContainerDirection::Row,
                 };
                 view::ViewNode::Container(view::ContainerNode {
@@ -779,7 +1495,10 @@ mod guest {
                         .and_then(Value::as_str)
                         .and_then(parse_justification),
                     wrap: false,
-                    event_id: None,
+                    event_id: value
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 })
             }
             Some("text") => view::ViewNode::Text(view::TextNode {
@@ -808,6 +1527,32 @@ mod guest {
                     style,
                 })
             }
+            Some("icon_button") => view::ViewNode::IconButton(view::IconButtonNode {
+                icon_name: value
+                    .get("icon_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                event_id: value
+                    .get("event_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                style,
+            }),
+            Some("badge") => view::ViewNode::Badge(view::BadgeNode {
+                label: value
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                style,
+            }),
+            Some("progress") => view::ViewNode::Progress(view::ProgressNode {
+                value: value.get("value").and_then(Value::as_f64).map(|v| v as f32).unwrap_or(0.0),
+                style,
+            }),
+            Some("divider") => view::ViewNode::Divider,
             _ => view::ViewNode::Spacer(view::SpacerNode { size: Some(0.0) }),
         };
         nodes.push(node);
@@ -840,10 +1585,11 @@ mod guest {
         }
 
         fn view(contribution_id: String) -> Result<Option<view::ViewTree>, types::Error> {
-            if contribution_id != "bar" {
-                return Ok(None);
-            }
-            let value = STATE.with(|state| state.borrow().view());
+            let value = match contribution_id.as_str() {
+                "bar" => STATE.with(|state| state.borrow().pill_view()),
+                "weather-menu" => STATE.with(|state| state.borrow().card_view()),
+                _ => return Ok(None),
+            };
             Ok(Some(build_view_tree(&value)))
         }
 
@@ -943,7 +1689,7 @@ mod tests {
         let geocode_request = effects[0]["request_id"].as_str().unwrap().to_owned();
         assert!(geocode_request.starts_with(GEOCODE_REQUEST));
         assert!(effects[0]["url"].as_str().unwrap().contains("Kolkata"));
-        assert!(state.view().to_string().contains("loading_indicator"));
+        assert!(state.pill_view().to_string().contains("loading_indicator"));
 
         let effects = state.handle_event(Event::HttpResponse {
             request_id: geocode_request,
@@ -986,7 +1732,7 @@ mod tests {
             error: None,
         });
         assert_eq!(effects, vec![invalidate_bar()]);
-        let view = state.view().to_string();
+        let view = state.pill_view().to_string();
         assert!(view.contains("29°C"));
         assert!(view.contains("Clear"));
     }
@@ -1081,5 +1827,165 @@ mod tests {
     #[test]
     fn query_values_are_percent_encoded() {
         assert_eq!(encode_query("São Paulo"), "S%C3%A3o%20Paulo");
+    }
+
+    #[test]
+    fn weekday_abbrev_matches_known_dates() {
+        // 2026-08-22 is a Saturday; 2000-01-01 (a well-known reference date) is a Saturday too.
+        assert_eq!(weekday_abbrev("2026-08-22"), "Sat");
+        assert_eq!(weekday_abbrev("2000-01-01"), "Sat");
+        assert_eq!(weekday_abbrev("2026-08-24"), "Mon");
+    }
+
+    fn forecast_body_with_hourly_and_daily() -> String {
+        json!({
+            "current": {
+                "temperature_2m": 29.4,
+                "weather_code": 0,
+                "is_day": 1,
+                "apparent_temperature": 31.0,
+                "relative_humidity_2m": 64.0,
+                "wind_speed_10m": 18.0
+            },
+            "current_units": { "temperature_2m": "°C" },
+            "hourly": {
+                "time": ["2026-08-22T14:00", "2026-08-22T15:00", "2026-08-22T16:00",
+                         "2026-08-22T17:00", "2026-08-22T18:00", "2026-08-22T19:00",
+                         "2026-08-22T20:00", "2026-08-22T21:00", "2026-08-22T22:00"],
+                "temperature_2m": [29.4, 28.0, 27.0, 26.0, 25.0, 24.0, 23.0, 22.0, 21.0],
+                "weather_code": [0, 1, 1, 2, 2, 3, 3, 3, 3],
+                "precipitation_probability": [10, 20, 30, 40, 50, 0, 0, 0, 0]
+            },
+            "daily": {
+                "time": ["2026-08-22", "2026-08-23", "2026-08-24", "2026-08-25",
+                         "2026-08-26", "2026-08-27", "2026-08-28"],
+                "temperature_2m_max": [29.0, 28.0, 27.0, 26.0, 28.0, 29.0, 30.0],
+                "temperature_2m_min": [21.0, 21.0, 20.0, 19.0, 20.0, 21.0, 22.0],
+                "weather_code": [0, 1, 2, 3, 1, 0, 0]
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn hourly_and_daily_forecast_are_parsed_and_windowed() {
+        let parsed = parse_forecast(&forecast_body_with_hourly_and_daily(), TemperatureUnit::Celsius)
+            .expect("forecast parses");
+
+        assert_eq!(parsed.hourly.len(), HOURLY_HOURS);
+        assert_eq!(parsed.hourly[0].label, "Now");
+        assert_eq!(parsed.hourly[1].label, "3 PM");
+        assert_eq!(parsed.hourly[0].precipitation_probability, Some(10.0));
+
+        assert_eq!(parsed.daily.len(), DAILY_DAYS);
+        assert_eq!(parsed.daily[0].label, "Today");
+        assert!(parsed.daily[0].is_today);
+        assert_eq!(parsed.daily[1].label, "Sun");
+        assert!(!parsed.daily[1].is_today);
+
+        assert_eq!(parsed.snapshot.apparent_temperature, Some(31.0));
+        assert_eq!(parsed.snapshot.humidity, Some(64.0));
+        assert_eq!(parsed.snapshot.wind_speed, Some(18.0));
+    }
+
+    fn state_with_forecast_loaded() -> WeatherState {
+        let mut state = WeatherState::default();
+        let effects = state.handle_event(Event::ContributionSettingsChanged {
+            contribution_id: "bar".into(),
+            settings: json!({ "location_mode": "manual", "latitude": 22.5726, "longitude": 88.3639 }),
+        });
+        let forecast_request = effects[0]["request_id"].as_str().unwrap().to_owned();
+        state.handle_event(Event::HttpResponse {
+            request_id: forecast_request,
+            status: Some(200),
+            body: forecast_body_with_hourly_and_daily(),
+            error: None,
+        });
+        state
+    }
+
+    #[test]
+    fn air_quality_succeeds_independently_of_forecast() {
+        let mut state = state_with_forecast_loaded();
+        let aqi_request = state.active_air_quality_request.clone().unwrap();
+        state.handle_event(Event::HttpResponse {
+            request_id: aqi_request,
+            status: Some(200),
+            body: json!({ "current": { "us_aqi": 83 } }).to_string(),
+            error: None,
+        });
+        let info = state.air_quality.expect("air quality set");
+        assert_eq!(info.us_aqi, 83);
+        assert_eq!(info.category(), "Moderate");
+        assert!(!info.is_unhealthy());
+        assert!(state.air_quality_error.is_none());
+    }
+
+    #[test]
+    fn air_quality_failure_does_not_affect_main_forecast_state() {
+        let mut state = state_with_forecast_loaded();
+        assert!(state.snapshot.is_some());
+        let aqi_request = state.active_air_quality_request.clone().unwrap();
+        state.handle_event(Event::HttpResponse {
+            request_id: aqi_request,
+            status: Some(503),
+            body: String::new(),
+            error: None,
+        });
+        assert!(state.air_quality.is_none());
+        assert!(state.air_quality_error.is_some());
+        // The main forecast must be completely unaffected by an independent AQI failure.
+        assert!(state.snapshot.is_some());
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn card_view_renders_hero_hourly_daily_details_and_footer() {
+        let mut state = state_with_forecast_loaded();
+        let aqi_request = state.active_air_quality_request.clone().unwrap();
+        state.handle_event(Event::HttpResponse {
+            request_id: aqi_request,
+            status: Some(200),
+            body: json!({ "current": { "us_aqi": 150 } }).to_string(),
+            error: None,
+        });
+
+        let card = state.card_view().to_string();
+        assert!(card.contains("29°C"));
+        assert!(card.contains("HOURLY FORECAST"));
+        assert!(card.contains(&format!("{DAILY_DAYS}-DAY FORECAST")));
+        assert!(card.contains("DETAILS"));
+        assert!(card.contains("Feels like"));
+        assert!(card.contains("Air Quality"));
+        assert!(card.contains("Unhealthy"));
+        assert!(card.contains("Updated just now"));
+    }
+
+    #[test]
+    fn card_view_shows_actionable_error_when_no_location_set() {
+        let mut state = WeatherState::default();
+        state.handle_event(Event::ContributionSettingsChanged {
+            contribution_id: "bar".into(),
+            settings: json!({ "location_mode": "manual" }),
+        });
+        let card = state.card_view().to_string();
+        assert!(card.contains("Set a weather location"));
+        assert!(card.contains("Add one in the Weather settings."));
+        assert!(card.contains("\"event_id\":\"refresh\""));
+    }
+
+    /// A card that grows the moment its independent, slightly-slower air-quality request
+    /// resolves reads as broken rather than "still loading" -- the air-quality section must
+    /// keep the exact same shape whether that data has arrived, failed, or is still in
+    /// flight, so opening the card is never followed by a surprise resize.
+    #[test]
+    fn air_quality_section_keeps_stable_shape_before_data_arrives() {
+        let state = state_with_forecast_loaded();
+        assert!(state.air_quality.is_none());
+        assert!(state.air_quality_error.is_none());
+        let card = state.card_view().to_string();
+        assert!(card.contains("Air Quality"));
+        assert!(card.contains("Checking…"));
+        assert!(card.contains("\"kind\":\"progress\""));
     }
 }

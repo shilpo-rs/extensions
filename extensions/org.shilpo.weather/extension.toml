@@ -17,6 +17,11 @@ id = "bar"
 name = "Weather"
 description = "Current conditions and temperature."
 
+[[contributions.bar_menus]]
+id = "weather-menu"
+name = "Weather Details"
+bar_widget = "bar"
+
 [[contributions.settings_pages]]
 id = "settings"
 name = "Weather"
@@ -34,8 +39,13 @@ events = ["network_changed", "timer_fired"]
 
 [[capabilities]]
 kind = "network:http"
-hosts = ["geocoding-api.open-meteo.com", "api.open-meteo.com", "ipwho.is"]
-paths = ["/v1/search*", "/v1/forecast*", "/"]
+hosts = [
+    "geocoding-api.open-meteo.com",
+    "api.open-meteo.com",
+    "air-quality-api.open-meteo.com",
+    "ipwho.is",
+]
+paths = ["/v1/search*", "/v1/forecast*", "/v1/air-quality*", "/"]
 
 [[capabilities]]
 kind = "location:read"
