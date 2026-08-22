@@ -386,7 +386,8 @@ impl WeatherState {
                 "direction": "row",
                 "children": children,
                 "style": null,
-                "gap": 5.0
+                "gap": 5.0,
+                "align_items": "center"
             }
         })
     }
@@ -590,14 +591,233 @@ fn weather_description(code: i32) -> &'static str {
 
 #[cfg(target_arch = "wasm32")]
 mod guest {
-    use super::WeatherState;
+    use super::{Event, WeatherState};
     use std::cell::RefCell;
 
+    use serde_json::Value;
     use shilpo_ext_sdk::bindings::Guest;
-    use shilpo_ext_sdk::bindings::shilpo::extension::{events, types, view};
+    use shilpo_ext_sdk::bindings::shilpo::extension::{events, http, location, types, view};
 
     thread_local! {
         static STATE: RefCell<WeatherState> = RefCell::new(WeatherState::default());
+    }
+
+    /// `ContributionSettingsChanged` carries the settings page's payload as an opaque
+    /// `data-value`, not JSON directly -- the host encodes it as either raw bytes or a
+    /// JSON-encoded text string (see `org.shilpo.wallpaper`'s identical `settings_from_value`).
+    fn settings_from_value(value: types::DataValue) -> Value {
+        let bytes = match value {
+            types::DataValue::BytesValue(bytes) => bytes,
+            types::DataValue::TextValue(text) => text.into_bytes(),
+            _ => return Value::Null,
+        };
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    /// Translates a WIT `extension-event` into `WeatherState`'s internal, JSON-shaped
+    /// `Event` -- the event/effect split lets `WeatherState`'s logic (and its unit tests)
+    /// stay independent of the WASM component boundary entirely.
+    fn convert_event(event: events::ExtensionEvent) -> Option<Event> {
+        match event {
+            events::ExtensionEvent::ContributionSettingsChanged(e) => {
+                Some(Event::ContributionSettingsChanged {
+                    contribution_id: e.contribution_id,
+                    settings: settings_from_value(e.settings),
+                })
+            }
+            events::ExtensionEvent::TimerFired(e) => Some(Event::TimerFired { name: e.name }),
+            events::ExtensionEvent::NetworkChanged(e) => Some(Event::NetworkChanged {
+                connected: e.connected,
+            }),
+            events::ExtensionEvent::HttpResponse(e) => Some(Event::HttpResponse {
+                request_id: e.request_id,
+                status: e.status,
+                body: e.body,
+                error: e.error,
+            }),
+            events::ExtensionEvent::LocationResponse(e) => Some(Event::LocationResponse {
+                latitude: e.latitude,
+                longitude: e.longitude,
+                accuracy_meters: e.accuracy_meters,
+                error: e.error,
+            }),
+            events::ExtensionEvent::Input(e) => Some(Event::Input {
+                contribution_id: e.contribution_id,
+                event_id: e.event_id,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Performs the host imports `WeatherState` requested. There is no "invalidate view"
+    /// host call in the WIT contract -- the shell re-invokes `view()` on its own render
+    /// cadence, so a state mutation alone is enough for a change to eventually show up.
+    fn apply_effects(effects: Vec<Value>) {
+        for effect in effects {
+            match effect.get("kind").and_then(Value::as_str) {
+                Some("location_read") => {
+                    let _ = location::read();
+                }
+                Some("http_request") => {
+                    let request_id = effect
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let url = effect
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let _ = http::request(&http::HttpRequest {
+                        request_id,
+                        url,
+                        method: "GET".into(),
+                        headers: Vec::new(),
+                        body: None,
+                        deadline: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_style(value: &Value) -> Option<view::ViewStyle> {
+        let color_token = |name: &str| -> Option<view::SemanticColorToken> {
+            match name {
+                "primary" => Some(view::SemanticColorToken::Primary),
+                "on_primary" | "on-primary" => Some(view::SemanticColorToken::OnPrimary),
+                "secondary" => Some(view::SemanticColorToken::Secondary),
+                "surface" => Some(view::SemanticColorToken::Surface),
+                "surface_container" | "surface-container" => {
+                    Some(view::SemanticColorToken::SurfaceContainer)
+                }
+                "on_surface" | "on-surface" => Some(view::SemanticColorToken::OnSurface),
+                "on_surface_variant" | "on-surface-variant" => {
+                    Some(view::SemanticColorToken::OnSurfaceVariant)
+                }
+                "outline" => Some(view::SemanticColorToken::Outline),
+                "error" => Some(view::SemanticColorToken::Error),
+                _ => None,
+            }
+        };
+        let as_f32 = |key: &str| value.get(key).and_then(Value::as_f64).map(|v| v as f32);
+        Some(view::ViewStyle {
+            padding: as_f32("padding"),
+            margin: as_f32("margin"),
+            width: as_f32("width"),
+            height: as_f32("height"),
+            corner_radius: as_f32("corner_radius"),
+            opacity: as_f32("opacity"),
+            color: value.get("color").and_then(Value::as_str).and_then(color_token),
+            background: value
+                .get("background")
+                .and_then(Value::as_str)
+                .and_then(color_token),
+            flex_grow: as_f32("flex_grow"),
+            border_width: None,
+            border_color: None,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
+            overflow: None,
+        })
+    }
+
+    fn parse_alignment(name: &str) -> Option<view::Alignment> {
+        match name {
+            "start" => Some(view::Alignment::Start),
+            "center" => Some(view::Alignment::Center),
+            "end" => Some(view::Alignment::End),
+            "stretch" => Some(view::Alignment::Stretch),
+            _ => None,
+        }
+    }
+
+    fn parse_justification(name: &str) -> Option<view::Justification> {
+        match name {
+            "start" => Some(view::Justification::Start),
+            "center" => Some(view::Justification::Center),
+            "end" => Some(view::Justification::End),
+            "space_between" | "space-between" => Some(view::Justification::SpaceBetween),
+            "space_around" | "space-around" => Some(view::Justification::SpaceAround),
+            _ => None,
+        }
+    }
+
+    /// `WeatherState::view()` builds a nested JSON tree with inline children; `view-tree` is a
+    /// flat arena addressed by index (`container-node.children: list<u32>`), so each node is
+    /// appended to `nodes` only after its own children have been (post-order), and the parent
+    /// stores their indices.
+    fn build_node(nodes: &mut Vec<view::ViewNode>, value: &Value) -> u32 {
+        let style = value.get("style").and_then(parse_style);
+        let node = match value.get("kind").and_then(Value::as_str) {
+            Some("container") => {
+                let children = value
+                    .get("children")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().map(|child| build_node(nodes, child)).collect())
+                    .unwrap_or_default();
+                let direction = match value.get("direction").and_then(Value::as_str) {
+                    Some("column") => view::ContainerDirection::Column,
+                    Some("stack") => view::ContainerDirection::Stack,
+                    _ => view::ContainerDirection::Row,
+                };
+                view::ViewNode::Container(view::ContainerNode {
+                    direction,
+                    children,
+                    style,
+                    gap: value.get("gap").and_then(Value::as_f64).map(|v| v as f32),
+                    align_items: value
+                        .get("align_items")
+                        .and_then(Value::as_str)
+                        .and_then(parse_alignment),
+                    justify_content: value
+                        .get("justify_content")
+                        .and_then(Value::as_str)
+                        .and_then(parse_justification),
+                    wrap: false,
+                    event_id: None,
+                })
+            }
+            Some("text") => view::ViewNode::Text(view::TextNode {
+                content: value
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                font_size: value.get("font_size").and_then(Value::as_f64).map(|v| v as f32),
+                bold: value.get("bold").and_then(Value::as_bool),
+                style,
+            }),
+            Some("icon") => view::ViewNode::Icon(view::IconNode {
+                name: value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                size: value.get("size").and_then(Value::as_f64).map(|v| v as f32),
+                style,
+            }),
+            Some("loading_indicator") => {
+                view::ViewNode::LoadingIndicator(view::LoadingIndicatorNode {
+                    size: value.get("size").and_then(Value::as_f64).map(|v| v as f32),
+                    color: None,
+                    style,
+                })
+            }
+            _ => view::ViewNode::Spacer(view::SpacerNode { size: Some(0.0) }),
+        };
+        nodes.push(node);
+        (nodes.len() - 1) as u32
+    }
+
+    fn build_view_tree(value: &Value) -> view::ViewTree {
+        let mut nodes = Vec::new();
+        let root = build_node(&mut nodes, value.get("root").unwrap_or(value));
+        view::ViewTree { nodes, root }
     }
 
     struct WeatherExtension;
@@ -611,12 +831,20 @@ mod guest {
             Ok(())
         }
 
-        fn on_event(_event: events::ExtensionEvent) -> Result<(), types::Error> {
+        fn on_event(event: events::ExtensionEvent) -> Result<(), types::Error> {
+            if let Some(event) = convert_event(event) {
+                let effects = STATE.with(|state| state.borrow_mut().handle_event(event));
+                apply_effects(effects);
+            }
             Ok(())
         }
 
-        fn view(_contribution_id: String) -> Result<Option<view::ViewTree>, types::Error> {
-            Ok(None)
+        fn view(contribution_id: String) -> Result<Option<view::ViewTree>, types::Error> {
+            if contribution_id != "bar" {
+                return Ok(None);
+            }
+            let value = STATE.with(|state| state.borrow().view());
+            Ok(Some(build_view_tree(&value)))
         }
 
         fn search(
