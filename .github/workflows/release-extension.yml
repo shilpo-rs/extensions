@@ -25,6 +25,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Validate release tag and manifest version
+        run: bash scripts/release-contract.sh validate-tag "${{ github.ref_name }}" "${{ inputs.extension_id }}"
 
       - name: Set up Rust toolchain
         run: |

@@ -3,6 +3,7 @@ name: PR Validation
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -12,6 +13,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  release-contract:
+    name: Release Contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Validate pull request title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: bash .github/scripts/check-pr-title.sh
+      - name: Test release contract
+        run: bash tests/test_release_contract.sh
+      - uses: taiki-e/install-action@a2a5f6e99e1a31540baa0468acfa302cff0f359f # v2.86.4
+        with:
+          tool: git-cliff@2.13.1
+      - name: Verify deterministic per-extension notes
+        run: |
+          for manifest in extensions/*/extension.toml; do
+            extension_id=${manifest#extensions/}
+            extension_id=${extension_id%/extension.toml}
+            bash scripts/release-contract.sh dry-run "$extension_id"
+          done
+
   validate-metadata:
     name: Validate Manifests & Governance
     runs-on: ubuntu-latest
