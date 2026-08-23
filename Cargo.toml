@@ -19,3 +19,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wit-bindgen = "0.60"
 shilpo-ext-sdk = { git = "https://github.com/shilpo-rs/sdks", rev = "c48c0f0c8736d7398d0b091d1f23f63963d9f897" }
+
+# TEMPORARY: overrides the pinned rev above with the local sdks checkout while its new
+# ViewStyle/TextNode builder methods are unpublished. Remove once shilpo-rs/sdks and
+# shilpo-rs/shilpo are pushed and the rev above is bumped to match.
+[patch."https://github.com/shilpo-rs/sdks"]
+shilpo-ext-sdk = { path = "../sdks/rust" }
