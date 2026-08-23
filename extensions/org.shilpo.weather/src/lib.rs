@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use shilpo_ext_sdk::prelude::*;
 
 const GEOCODE_REQUEST: &str = "weather-geocode";
 const IP_GEOCODE_REQUEST: &str = "weather-ip-geocode";
@@ -9,7 +10,7 @@ const FORECAST_REQUEST: &str = "weather-forecast";
 const AIR_QUALITY_REQUEST: &str = "weather-air-quality";
 const LOCATION_LOOKUP_REQUEST: &str = "weather-location-lookup";
 
-const HOURLY_HOURS: usize = 8;
+const HOURLY_HOURS: usize = 5;
 const DAILY_DAYS: usize = 6;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
@@ -122,6 +123,7 @@ struct DailyEntry {
     high: f64,
     low: f64,
     weather_code: i32,
+    precipitation_probability: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -328,7 +330,7 @@ impl WeatherState {
             "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}\
              &current=temperature_2m,weather_code,is_day,apparent_temperature,relative_humidity_2m,wind_speed_10m\
              &hourly=temperature_2m,weather_code,precipitation_probability\
-             &daily=temperature_2m_max,temperature_2m_min,weather_code\
+             &daily=temperature_2m_max,temperature_2m_min,weather_code,precipitation_probability_max\
              &forecast_days={}&timezone=auto&temperature_unit={}",
             latitude,
             longitude,
@@ -347,8 +349,13 @@ impl WeatherState {
         // mode's own geolocation response already carries a city field (see
         // `parse_ip_location`), so a second network round-trip would be redundant there.
         if self.settings.location_mode == LocationMode::Automatic {
+            // `api.bigdatacloud.net` now 307-redirects every request to `api-bdc.io` -- the
+            // extension host's HTTP client doesn't follow redirects, so a 307 with no body
+            // reads as a plain failure and silently falls back to the coarser
+            // timezone-derived label. Hitting the redirect target directly avoids depending
+            // on redirect-following behavior that was never actually there.
             let lookup_url = format!(
-                "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={:.4}&longitude={:.4}&localityLanguage=en",
+                "https://api-bdc.io/data/reverse-geocode-client?latitude={:.4}&longitude={:.4}&localityLanguage=en",
                 latitude, longitude
             );
             effects.push(self.location_lookup_request(lookup_url));
@@ -511,7 +518,7 @@ impl WeatherState {
     /// "selected" treatment a native bar widget like battery gives itself, now reachable
     /// because the extension palette covers the full Material role set rather than a
     /// restricted subset with no safe `on_secondary` to pair with a `secondary` fill.
-    fn pill_view(&self) -> Value {
+    fn pill_view(&self) -> ViewTree {
         let (icon, temperature, condition) = if let Some(snapshot) = &self.snapshot {
             (
                 weather_icon(snapshot.weather_code, snapshot.is_day),
@@ -526,126 +533,120 @@ impl WeatherState {
             ("cloud", "Weather".into(), "")
         };
         let (fg, fg_muted) = if self.is_menu_open {
-            ("on_secondary_container", "on_secondary_container")
+            (
+                SemanticColorToken::OnSecondaryContainer,
+                SemanticColorToken::OnSecondaryContainer,
+            )
         } else {
-            ("on_surface", "on_surface_variant")
+            (SemanticColorToken::OnSurface, SemanticColorToken::OnSurfaceVariant)
         };
-        let mut children = vec![if self.loading {
-            json!({ "kind": "loading_indicator", "size": 24.0, "style": { "color": fg_muted } })
+        let mut children: Vec<NodeSpec> = vec![if self.loading {
+            loading_indicator()
+                .size(24.0)
+                .style(style().color(fg_muted))
+                .into_node_spec()
         } else {
-            icon_node(icon, 16.0, fg_muted)
+            icon_node(icon, 16.0, fg_muted).into_node_spec()
         }];
         if !temperature.is_empty() {
-            children.push(text_node(&temperature, 13.0, true, fg));
+            children.push(text_node(&temperature, 13.0, true, fg).into_node_spec());
         }
         if self.settings.show_condition && !condition.is_empty() {
-            children.push(text_node(condition, 12.0, false, fg_muted));
+            children.push(text_node(condition, 12.0, false, fg_muted).into_node_spec());
         }
-        let style = if self.is_menu_open {
-            json!({ "padding": 4.0, "corner_radius": 999.0, "background": "secondary_container" })
-        } else {
-            Value::Null
-        };
-        json!({
-            "root": {
-                "kind": "container",
-                "direction": "row",
-                "children": children,
-                "style": style,
-                "gap": 5.0,
-                "align_items": "center"
-            }
-        })
+        let mut root = row().children(children).gap(5.0).align_items(Alignment::Center);
+        if self.is_menu_open {
+            root = root.style(
+                style()
+                    .padding(4.0)
+                    .corner_radius(999.0)
+                    .background(SemanticColorToken::SecondaryContainer),
+            );
+        }
+        root.build()
     }
 
     /// Builds the `weather-menu` bar-menu card. Unlike `pill_view`, this always renders full
     /// prose rather than a single-icon fallback: a card is somewhere someone actually reads
     /// text, so failures get an actual reason instead of a generic glyph.
-    fn card_view(&self) -> Value {
-        let root = if self.loading && self.snapshot.is_none() {
+    fn card_view(&self) -> ViewTree {
+        let root: ContainerBuilder = if self.loading && self.snapshot.is_none() {
             Self::card_loading_state()
         } else if let (true, Some(error)) = (self.snapshot.is_none(), &self.error) {
             Self::card_error_state(error)
         } else if let Some(snapshot) = &self.snapshot {
-            let mut children = vec![self.card_location_header(), self.card_hero(snapshot)];
+            let mut children: Vec<NodeSpec> = vec![
+                self.card_location_header().into_node_spec(),
+                self.card_hero(snapshot).into_node_spec(),
+            ];
             if !self.hourly.is_empty() {
-                children.push(section_label("HOURLY FORECAST"));
-                children.push(self.card_hourly_strip());
+                children.push(section_label("HOURLY FORECAST").into_node_spec());
+                children.push(self.card_hourly_strip().into_node_spec());
             }
             if !self.daily.is_empty() {
-                children.push(section_label(&format!("{DAILY_DAYS}-DAY FORECAST")));
-                children.push(self.card_daily_list());
+                children.push(section_label(&format!("{DAILY_DAYS}-DAY FORECAST")).into_node_spec());
+                children.push(self.card_daily_list().into_node_spec());
             }
-            children.push(json!({
-                "kind": "container",
-                "direction": "column",
-                "gap": 3.0,
-                "children": [self.card_humidity_and_wind(snapshot), self.card_air_quality()]
-            }));
-            json!({
-                "kind": "container",
-                "direction": "column",
-                "children": children,
-                "gap": 14.0,
-                "align_items": "stretch",
-                "style": { "width": 336.0 }
-            })
+            children.push(self.card_humidity_and_wind(snapshot).into_node_spec());
+            column()
+                .children(children)
+                .gap(14.0)
+                .align_items(Alignment::Stretch)
+                .style(style().width(336.0))
         } else {
             Self::card_error_state("Set a weather location")
         };
-        json!({ "root": root })
+        root.build()
     }
 
-    fn card_loading_state() -> Value {
-        json!({
-            "kind": "container",
-            "direction": "column",
-            "align_items": "center",
-            "justify_content": "center",
-            "gap": 10.0,
-            "style": { "width": 300.0, "padding": 32.0 },
-            "children": [
-                { "kind": "loading_indicator", "size": 32.0, "style": { "color": "on_surface_variant" } },
-                text_node("Loading weather…", 13.0, false, "on_surface_variant")
-            ]
-        })
+    fn card_loading_state() -> ContainerBuilder {
+        column()
+            .align_items(Alignment::Center)
+            .justify_content(Justification::Center)
+            .gap(10.0)
+            .style(style().width(300.0).padding(32.0))
+            .child(
+                loading_indicator()
+                    .size(32.0)
+                    .style(style().color(SemanticColorToken::OnSurfaceVariant)),
+            )
+            .child(text_node(
+                "Loading weather…",
+                13.0,
+                false,
+                SemanticColorToken::OnSurfaceVariant,
+            ))
     }
 
-    fn card_error_state(error: &str) -> Value {
-        let mut children = vec![
-            icon_node("warning", 28.0, "error"),
-            text_node(error, 13.0, false, "on_surface_variant"),
+    fn card_error_state(error: &str) -> ContainerBuilder {
+        let mut children: Vec<NodeSpec> = vec![
+            icon_node("warning", 28.0, SemanticColorToken::Error).into_node_spec(),
+            text_node(error, 13.0, false, SemanticColorToken::OnSurfaceVariant).into_node_spec(),
         ];
         if error == "Set a weather location" {
-            children.push(text_node(
-                "Add one in the Weather settings.",
-                12.0,
-                false,
-                "on_surface_variant",
-            ));
+            children.push(
+                text_node(
+                    "Add one in the Weather settings.",
+                    12.0,
+                    false,
+                    SemanticColorToken::OnSurfaceVariant,
+                )
+                .into_node_spec(),
+            );
         }
-        children.push(json!({
-            "kind": "icon_button",
-            "icon_name": "refresh",
-            "event_id": "refresh",
-            "style": { "color": "on_surface_variant" }
-        }));
-        json!({
-            "kind": "container",
-            "direction": "column",
-            "align_items": "center",
-            "justify_content": "center",
-            "gap": 8.0,
-            "style": { "width": 300.0, "padding": 32.0 },
-            "children": children
-        })
+        children.push(
+            icon_button("refresh", "refresh")
+                .style(style().color(SemanticColorToken::OnSurfaceVariant))
+                .into_node_spec(),
+        );
+        column()
+            .align_items(Alignment::Center)
+            .justify_content(Justification::Center)
+            .gap(8.0)
+            .style(style().width(300.0).padding(32.0))
+            .children(children)
     }
 
-    /// Manual mode already carries the exact name the user typed. Automatic/IP modes only
-    /// resolve coordinates, so `location_city` (reverse-geocoded, or read straight off the
-    /// IP provider's response) is preferred when available, falling back to the city segment
-    /// of the IANA timezone the forecast response carries (e.g. "Asia/Kolkata" -> "Kolkata")
-    /// -- a coarser but always-available last resort if the lookup itself failed.
     fn location_label(&self) -> Option<String> {
         if self.settings.location_mode == LocationMode::Manual && !self.settings.location.is_empty() {
             return Some(self.settings.location.clone());
@@ -663,59 +664,44 @@ impl WeatherState {
         }
     }
 
-    /// Kept as a separate top-level card section (rather than nested inside `card_hero`) so
-    /// it stretches to the card's full width exactly like every other section -- an extra
-    /// wrapping level here previously left this row and `card_hero`'s row without a definite
-    /// width to run `space_between` against, collapsing them down to their shrink-wrapped
-    /// content size and wrapping text character-by-character.
-    fn card_location_header(&self) -> Value {
+    fn card_location_header(&self) -> ContainerBuilder {
         let location = self.location_label();
-        let mut title_row = vec![text_node(
-            location.as_deref().unwrap_or("Weather"),
-            20.0,
-            true,
-            "on_surface",
-        )];
+        let mut title_row: Vec<NodeSpec> = vec![
+            text_node(
+                location.as_deref().unwrap_or("Weather"),
+                22.0,
+                true,
+                SemanticColorToken::OnSurface,
+            )
+            .into_node_spec(),
+        ];
         if location.is_some() {
-            title_row.push(icon_node("location_on", 16.0, "primary"));
+            title_row.push(icon_node("location_on", 18.0, SemanticColorToken::Primary).into_node_spec());
         }
-        json!({
-            "kind": "container",
-            "direction": "row",
-            "align_items": "center",
-            "justify_content": "space_between",
-            "children": [
-                {
-                    "kind": "container",
-                    "direction": "column",
-                    "gap": 2.0,
-                    "children": [
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "align_items": "center",
-                            "gap": 6.0,
-                            "children": title_row
-                        },
-                        text_node(&self.last_updated_label(), 10.0, true, "primary")
-                    ]
-                },
-                {
-                    "kind": "icon_button",
-                    "icon_name": "refresh",
-                    "event_id": "refresh",
-                    "style": {
-                        "color": "on_surface_variant",
-                        "padding": 8.0,
-                        "corner_radius": 999.0,
-                        "background": "surface_container"
-                    }
-                }
-            ]
-        })
+        row()
+            .align_items(Alignment::Center)
+            .justify_content(Justification::SpaceBetween)
+            .child(
+                column()
+                    .gap(2.0)
+                    .child(row().align_items(Alignment::Center).gap(6.0).children(title_row))
+                    .child(text_node(
+                        self.last_updated_label(),
+                        10.0,
+                        true,
+                        SemanticColorToken::Primary,
+                    )),
+            )
+            .child(icon_button("refresh", "refresh").style(
+                style()
+                    .color(SemanticColorToken::OnSurfaceVariant)
+                    .padding(8.0)
+                    .corner_radius(999.0)
+                    .background(SemanticColorToken::SurfaceContainer),
+            ))
     }
 
-    fn card_hero(&self, snapshot: &WeatherSnapshot) -> Value {
+    fn card_hero(&self, snapshot: &WeatherSnapshot) -> ContainerBuilder {
         let icon = weather_icon(snapshot.weather_code, snapshot.is_day);
         let condition = weather_description(snapshot.weather_code);
         let (today_high, today_low) = self
@@ -725,231 +711,293 @@ impl WeatherState {
             .unwrap_or((None, None));
 
         let temp_str = format!("{:.0}", snapshot.temperature);
-        let temp_row = json!({
-            "kind": "container",
-            "direction": "row",
-            "align_items": "start",
-            "children": [
-                text_node(&temp_str, 60.0, false, "on_surface"),
-                text_node(&snapshot.unit, 30.0, false, "primary")
-            ]
-        });
+        let temp_row = row()
+            .align_items(Alignment::Start)
+            .gap(3.0)
+            .child(
+                text_node(&temp_str, 80.0, false, SemanticColorToken::OnSurface)
+                    .line_height(64.0),
+            )
+            .child(
+                row()
+                    .style(style().padding_top(6.0))
+                    .child(
+                        text_node(&snapshot.unit, 22.0, false, SemanticColorToken::Primary)
+                            .line_height(22.0),
+                    ),
+            );
 
-        let mut hero_left = vec![
-            temp_row,
-            text_node(condition, 18.0, false, "on_surface_variant"),
-        ];
+        // A real blurred glow (a shadow with no offset, blur only) replacing the earlier
+        // two-circle stack hack that faked a halo with a flat translucent disc -- now that
+        // ShadowStyle exists, the actual effect is one line on the badge itself.
+        let icon_badge = row()
+            .align_items(Alignment::Center)
+            .justify_content(Justification::Center)
+            .style(
+                style()
+                    .width(88.0)
+                    .height(88.0)
+                    .corner_radius(44.0)
+                    .background(SemanticColorToken::SurfaceContainer)
+                    .glow(SemanticColorToken::Primary, 28.0),
+            )
+            .child(icon_node(icon, 36.0, SemanticColorToken::Primary));
+
+        // The temp number and the icon badge share one row so they read as a single visual
+        // band; the condition label and the H/L pill sit below, spanning the full width of
+        // that same row. The pill sits inside its own `justify_content: start` wrapper rather
+        // than directly in this column -- without that, the column's stretch would size the
+        // pill to the column's full width instead of to its own content, turning a small
+        // chip into a bar spanning the card.
+        let hero = column()
+            .gap(6.0)
+            .child(
+                row()
+                    .align_items(Alignment::Center)
+                    .justify_content(Justification::SpaceBetween)
+                    .child(temp_row)
+                    .child(icon_badge),
+            )
+            .child(text_node(condition, 18.0, false, SemanticColorToken::OnSurfaceVariant));
+
+        let aqi_badge = {
+            let (text, fg) = if let Some(info) = self.air_quality {
+                let fg = if info.is_unhealthy() {
+                    SemanticColorToken::Error
+                } else {
+                    SemanticColorToken::Primary
+                };
+                (format!("AQI {} · {}", info.us_aqi, info.category()), fg)
+            } else if self.air_quality_error.is_some() {
+                ("AQI Unavailable".to_owned(), SemanticColorToken::OnSurfaceVariant)
+            } else {
+                ("AQI Checking…".to_owned(), SemanticColorToken::OnSurfaceVariant)
+            };
+            row()
+                .align_items(Alignment::Center)
+                .gap(6.0)
+                .style(
+                    style()
+                        .padding(7.0)
+                        .padding_left(14.0)
+                        .padding_right(14.0)
+                        .corner_radius(999.0)
+                        .background(SemanticColorToken::SurfaceContainer),
+                )
+                .child(icon_node("temp_preferences_eco", 14.0, fg))
+                .child(text_node(text, 13.0, true, fg))
+        };
+
+        let mut footer_row = row()
+            .align_items(Alignment::Center)
+            .justify_content(Justification::SpaceBetween);
 
         if let (Some(high), Some(low)) = (today_high, today_low) {
-            hero_left.push(json!({
-                "kind": "container",
-                "direction": "row",
-                "align_items": "center",
-                "gap": 6.0,
-                "style": {
-                    "padding": 8.0,
-                    "corner_radius": 10.0,
-                    "background": "surface_container"
-                },
-                "children": [
-                    text_node(&format_degrees(high), 13.0, true, "on_surface"),
-                    text_node("·", 13.0, false, "on_surface_variant"),
-                    text_node(&format_degrees(low), 13.0, false, "on_surface_variant")
-                ]
-            }));
+            let pill = row()
+                .align_items(Alignment::Center)
+                .gap(6.0)
+                .style(
+                    style()
+                        .padding(7.0)
+                        .padding_left(14.0)
+                        .padding_right(14.0)
+                        .corner_radius(999.0)
+                        .background(SemanticColorToken::SurfaceContainer),
+                )
+                .child(text_node(
+                    format_degrees(low),
+                    13.0,
+                    false,
+                    SemanticColorToken::OnSurfaceVariant,
+                ))
+                .child(text_node("·", 13.0, false, SemanticColorToken::OnSurfaceVariant))
+                .child(text_node(
+                    format_degrees(high),
+                    13.0,
+                    true,
+                    SemanticColorToken::OnSurface,
+                ));
+            footer_row = footer_row.child(pill);
+        } else {
+            footer_row = footer_row.child(row());
         }
 
-        json!({
-            "kind": "container",
-            "direction": "row",
-            "align_items": "center",
-            "justify_content": "space_between",
-            "gap": 12.0,
-            "children": [
-                {
-                    "kind": "container",
-                    "direction": "column",
-                    "gap": 6.0,
-                    "style": { "flex_grow": 1.0 },
-                    "children": hero_left
-                },
-                {
-                    "kind": "container",
-                    "direction": "stack",
-                    "style": { "width": 112.0, "height": 112.0 },
-                    "children": [
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "style": {
-                                "width": 112.0,
-                                "height": 112.0,
-                                "corner_radius": 56.0,
-                                "background": "primary_container",
-                                "opacity": 0.35
-                            }
-                        },
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "align_items": "center",
-                            "justify_content": "center",
-                            "style": { "width": 112.0, "height": 112.0 },
-                            "children": [{
-                                "kind": "container",
-                                "direction": "row",
-                                "align_items": "center",
-                                "justify_content": "center",
-                                "style": {
-                                    "width": 84.0,
-                                    "height": 84.0,
-                                    "corner_radius": 42.0,
-                                    "background": "surface_container"
-                                },
-                                "children": [icon_node(icon, 40.0, "primary")]
-                            }]
-                        }
-                    ]
-                }
-            ]
-        })
+        footer_row = footer_row.child(aqi_badge);
+        hero.child(footer_row)
     }
 
-    fn card_hourly_strip(&self) -> Value {
-        let tiles: Vec<Value> = self
+    /// A connected segmented group forming a pill silhouette across the row: outer corners of
+    /// the first and last tiles carry the container's outer radius, while adjacent inner corners
+    /// use a subtle radius so the strip reads as one unified forecast bar. `flex_grow` ensures
+    /// exactly `HOURLY_HOURS` tiles evenly fill the available card width.
+    fn card_hourly_strip(&self) -> ContainerBuilder {
+        let tile_count = self.hourly.len();
+        let tiles: Vec<NodeSpec> = self
             .hourly
             .iter()
-            .map(|hour| {
+            .enumerate()
+            .map(|(index, hour)| {
                 let is_now = hour.label == "Now";
                 let (label_fg, icon_fg, temp_fg, tile_bg) = if is_now {
-                    ("on_primary_container", "on_primary_container", "on_primary_container", "primary_container")
+                    (
+                        SemanticColorToken::OnPrimaryContainer,
+                        SemanticColorToken::OnPrimaryContainer,
+                        SemanticColorToken::OnPrimaryContainer,
+                        SemanticColorToken::PrimaryContainer,
+                    )
                 } else {
-                    ("on_surface_variant", "on_surface_variant", "on_surface", "surface_container")
+                    (
+                        SemanticColorToken::OnSurfaceVariant,
+                        SemanticColorToken::OnSurfaceVariant,
+                        SemanticColorToken::OnSurface,
+                        SemanticColorToken::SurfaceContainer,
+                    )
                 };
-                let mut children = vec![text_node(&hour.label, 11.0, is_now, label_fg)];
-                children.push(icon_node(weather_icon(hour.weather_code, true), 22.0, icon_fg));
-                children.push(text_node(&format_degrees(hour.temperature), 14.0, true, temp_fg));
+                let mut tile = column()
+                    .align_items(Alignment::Center)
+                    .gap(6.0)
+                    .child(text_node(&hour.label, 11.0, is_now, label_fg))
+                    .child(icon_node(weather_icon(hour.weather_code, true), 22.0, icon_fg))
+                    .child(text_node(format_degrees(hour.temperature), 14.0, true, temp_fg));
                 if let Some(chance) = hour.precipitation_probability
                     && chance > 0.0
                 {
-                    let chance_fg = if is_now { "on_primary_container" } else { "on_surface_variant" };
-                    children.push(json!({
-                        "kind": "container",
-                        "direction": "row",
-                        "align_items": "center",
-                        "gap": 2.0,
-                        "children": [
-                            icon_node("water_drop", 10.0, chance_fg),
-                            text_node(&format!("{chance:.0}%"), 10.0, false, chance_fg)
-                        ]
-                    }));
+                    let chance_fg = if is_now {
+                        SemanticColorToken::OnPrimaryContainer
+                    } else {
+                        SemanticColorToken::OnSurfaceVariant
+                    };
+                    tile = tile.child(
+                        row()
+                            .align_items(Alignment::Center)
+                            .gap(2.0)
+                            .child(icon_node("water_drops", 10.0, chance_fg))
+                            .child(text_node(format!("{chance:.0}%"), 10.0, false, chance_fg)),
+                    );
                 }
-                let mut card_style = json!({
-                    "width": 58.0,
-                    "padding": 10.0,
-                    "corner_radius": 10.0,
-                    "background": tile_bg
-                });
+                let (tl, tr, bl, br) = if tile_count <= 1 {
+                    (20.0, 20.0, 20.0, 20.0)
+                } else if index == 0 {
+                    (20.0, 4.0, 20.0, 4.0)
+                } else if index + 1 == tile_count {
+                    (4.0, 20.0, 4.0, 20.0)
+                } else {
+                    (4.0, 4.0, 4.0, 4.0)
+                };
+                let mut tile_style = style()
+                    .flex_grow(1.0)
+                    .padding(10.0)
+                    .corner_radii(tl, tr, bl, br)
+                    .background(tile_bg);
                 if is_now {
-                    card_style["border_width"] = json!(1.0);
-                    card_style["border_color"] = json!("primary");
+                    tile_style = tile_style.border_width(1.0).border_color(SemanticColorToken::Primary);
                 }
-                json!({
-                    "kind": "container",
-                    "direction": "column",
-                    "align_items": "center",
-                    "gap": 6.0,
-                    "style": card_style,
-                    "children": children
-                })
+                tile.style(tile_style).into_node_spec()
             })
             .collect();
-        json!({
-            "kind": "container",
-            "direction": "row",
-            "gap": 3.0,
-            "style": { "width": 336.0, "overflow": "scroll" },
-            "children": tiles
-        })
+        row().gap(4.0).children(tiles)
     }
 
-    /// Only "Today" gets a filled tonal background, like the selected segment in a Material
-    /// You grouped-button row -- every other day sits flat against the card so the highlight
-    /// reads as a single call-out rather than a stack of identical boxed rows.
-    fn card_daily_list(&self) -> Value {
-        let rows: Vec<Value> = self
+    /// A connected segmented column forming a pill silhouette across the daily list: outer corners
+    /// of the top (Today) and bottom rows carry the container's outer radius, while adjacent
+    /// inner corners use a subtle radius so the list reads as one unified forecast card.
+    fn card_daily_list(&self) -> ContainerBuilder {
+        let row_count = self.daily.len();
+        let rows: Vec<NodeSpec> = self
             .daily
             .iter()
-            .map(|day| {
+            .enumerate()
+            .map(|(index, day)| {
                 let (label_fg, icon_fg, desc_fg, low_fg, high_fg) = if day.is_today {
                     (
-                        "on_primary_container",
-                        "on_primary_container",
-                        "on_primary_container",
-                        "on_primary_container",
-                        "on_primary_container",
+                        SemanticColorToken::OnPrimaryContainer,
+                        SemanticColorToken::OnPrimaryContainer,
+                        SemanticColorToken::OnPrimaryContainer,
+                        SemanticColorToken::OnPrimaryContainer,
+                        SemanticColorToken::OnPrimaryContainer,
                     )
                 } else {
                     (
-                        "on_surface",
-                        "on_surface_variant",
-                        "on_surface_variant",
-                        "on_surface_variant",
-                        "on_surface",
+                        SemanticColorToken::OnSurface,
+                        SemanticColorToken::OnSurfaceVariant,
+                        SemanticColorToken::OnSurfaceVariant,
+                        SemanticColorToken::OnSurfaceVariant,
+                        SemanticColorToken::OnSurface,
                     )
                 };
 
-                let mut row_style = json!({ "padding": 12.0, "corner_radius": 16.0 });
+                let (tl, tr, bl, br) = if row_count <= 1 {
+                    (20.0, 20.0, 20.0, 20.0)
+                } else if index == 0 {
+                    (20.0, 20.0, 4.0, 4.0)
+                } else if index + 1 == row_count {
+                    (4.0, 4.0, 20.0, 20.0)
+                } else {
+                    (4.0, 4.0, 4.0, 4.0)
+                };
+                let mut row_style = style().padding(12.0).corner_radii(tl, tr, bl, br);
                 if day.is_today {
-                    row_style["background"] = json!("primary_container");
-                    row_style["border_width"] = json!(1.0);
-                    row_style["border_color"] = json!("primary");
+                    row_style = row_style
+                        .background(SemanticColorToken::PrimaryContainer)
+                        .border_width(1.0)
+                        .border_color(SemanticColorToken::Primary);
+                } else {
+                    row_style = row_style.background(SemanticColorToken::SurfaceContainer);
                 }
 
-                json!({
-                    "kind": "container",
-                    "direction": "row",
-                    "align_items": "center",
-                    "gap": 10.0,
-                    "style": row_style,
-                    "children": [
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "style": { "width": 44.0 },
-                            "children": [text_node(&day.label, 13.0, true, label_fg)]
+                // A fixed-width slot right before the low/high pair, rather than tacked onto
+                // the end of the description text, so the percentage lands at the same x
+                // position on every row instead of drifting with how long each day's
+                // condition text happens to be.
+                let precip_slot = row()
+                    .justify_content(Justification::End)
+                    .style(style().width(44.0))
+                    .child_opt(day.precipitation_probability.filter(|&chance| chance > 0.0).map(
+                        |chance| {
+                            row()
+                                .align_items(Alignment::Center)
+                                .gap(2.0)
+                                .child(icon_node("water_drops", 10.0, desc_fg))
+                                .child(text_node(format!("{chance:.0}%"), 11.0, false, desc_fg))
                         },
-                        icon_node(weather_icon(day.weather_code, true), 18.0, icon_fg),
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "style": { "flex_grow": 1.0 },
-                            "children": [text_node(weather_description(day.weather_code), 13.0, false, desc_fg)]
-                        },
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "align_items": "center",
-                            "gap": 12.0,
-                            "children": [
-                                text_node(&format_degrees(day.low), 13.0, false, low_fg),
-                                text_node(&format_degrees(day.high), 13.0, true, high_fg)
-                            ]
-                        }
-                    ]
-                })
+                    ));
+
+                let low_slot = row()
+                    .justify_content(Justification::End)
+                    .style(style().width(28.0))
+                    .child(text_node(format_degrees(day.low), 13.0, false, low_fg));
+
+                let high_slot = row()
+                    .justify_content(Justification::End)
+                    .style(style().width(28.0))
+                    .child(text_node(format_degrees(day.high), 13.0, true, high_fg));
+
+                row()
+                    .align_items(Alignment::Center)
+                    .gap(8.0)
+                    .style(row_style)
+                    .child(
+                        row()
+                            .style(style().width(48.0))
+                            .child(text_node(&day.label, 13.0, true, label_fg)),
+                    )
+                    .child(icon_node(weather_icon(day.weather_code, true), 18.0, icon_fg))
+                    .child(
+                        row()
+                            .style(style().flex_grow(1.0))
+                            .child(text_node(weather_description(day.weather_code), 13.0, false, desc_fg)),
+                    )
+                    .child(precip_slot)
+                    .child(low_slot)
+                    .child(high_slot)
+                    .into_node_spec()
             })
             .collect();
 
-        json!({
-            "kind": "container",
-            "direction": "column",
-            "gap": 4.0,
-            "children": rows
-        })
+        column().gap(4.0).children(rows)
     }
 
-    fn card_humidity_and_wind(&self, snapshot: &WeatherSnapshot) -> Value {
+    fn card_humidity_and_wind(&self, snapshot: &WeatherSnapshot) -> ContainerBuilder {
         let humidity_val = snapshot
             .humidity
             .map(|h| format!("{h:.0}%"))
@@ -960,193 +1008,69 @@ impl WeatherState {
             .map(|w| format!("{w:.0}"))
             .unwrap_or_else(|| "--".into());
 
-        json!({
-            "kind": "container",
-            "direction": "row",
-            "gap": 3.0,
-            "children": [
-                {
-                    "kind": "container",
-                    "direction": "column",
-                    "gap": 6.0,
-                    "style": {
-                        "flex_grow": 1.0,
-                        "padding": 14.0,
-                        "corner_radius": 18.0,
-                        "background": "primary_container"
-                    },
-                    "children": [
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "align_items": "center",
-                            "gap": 4.0,
-                            "children": [
-                                icon_node("water_drop", 14.0, "on_primary_container"),
-                                text_node("HUMIDITY", 11.0, true, "on_primary_container")
-                            ]
-                        },
-                        text_node(&humidity_val, 26.0, true, "on_primary_container")
-                    ]
-                },
-                {
-                    "kind": "container",
-                    "direction": "column",
-                    "gap": 6.0,
-                    "style": {
-                        "flex_grow": 1.0,
-                        "padding": 14.0,
-                        "corner_radius": 18.0,
-                        "background": "surface_container"
-                    },
-                    "children": [
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "align_items": "center",
-                            "gap": 4.0,
-                            "children": [
-                                icon_node("air", 14.0, "on_surface_variant"),
-                                text_node("WIND", 11.0, true, "on_surface_variant")
-                            ]
-                        },
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "align_items": "baseline",
-                            "gap": 4.0,
-                            "children": [
-                                text_node(&wind_val, 26.0, true, "on_surface"),
-                                text_node("km/h", 13.0, false, "on_surface_variant")
-                            ]
-                        }
-                    ]
-                }
-            ]
-        })
+        let humidity_tile = column()
+            .gap(8.0)
+            .style(
+                style()
+                    .flex_grow(1.0)
+                    .padding(14.0)
+                    .padding_left(16.0)
+                    .padding_right(16.0)
+                    .corner_radii(20.0, 4.0, 20.0, 4.0)
+                    .background(SemanticColorToken::SurfaceContainer),
+            )
+            .child(
+                row()
+                    .align_items(Alignment::Center)
+                    .gap(6.0)
+                    .child(icon_node("humidity_percentage", 15.0, SemanticColorToken::OnSurfaceVariant))
+                    .child(text_node("HUMIDITY", 11.0, true, SemanticColorToken::OnSurfaceVariant)),
+            )
+            .child(
+                text_node(&humidity_val, 28.0, true, SemanticColorToken::OnSurface)
+                    .line_height(28.0),
+            );
+
+        let wind_tile = column()
+            .gap(8.0)
+            .style(
+                style()
+                    .flex_grow(1.0)
+                    .padding(14.0)
+                    .padding_left(16.0)
+                    .padding_right(16.0)
+                    .corner_radii(4.0, 20.0, 4.0, 20.0)
+                    .background(SemanticColorToken::SurfaceContainer),
+            )
+            .child(
+                row()
+                    .align_items(Alignment::Center)
+                    .gap(6.0)
+                    .child(icon_node("air", 15.0, SemanticColorToken::OnSurfaceVariant))
+                    .child(text_node("WIND", 11.0, true, SemanticColorToken::OnSurfaceVariant)),
+            )
+            .child(
+                row()
+                    .align_items(Alignment::End)
+                    .gap(4.0)
+                    .child(
+                        text_node(&wind_val, 28.0, true, SemanticColorToken::OnSurface)
+                            .line_height(28.0),
+                    )
+                    .child(
+                        row()
+                            .style(style().padding_bottom(4.0))
+                            .child(
+                                text_node("km/h", 14.0, false, SemanticColorToken::OnSurfaceVariant)
+                                    .line_height(14.0),
+                            ),
+                    ),
+            );
+
+        row().gap(4.0).child(humidity_tile).child(wind_tile)
     }
 
-    /// Always returns a section (never `None`) so the card's height doesn't jump once the
-    /// air-quality request -- independent of, and typically a little slower than, the main
-    /// forecast fetch -- actually resolves. A card that grows out from under itself moments
-    /// after opening reads as broken, not "progressively loading".
-    fn card_air_quality(&self) -> Value {
-        let (status, badge_color, active_segments, is_error) = if let Some(info) = &self.air_quality {
-            let segs = match info.us_aqi {
-                0..=50 => 1,
-                51..=100 => 2,
-                101..=150 => 3,
-                151..=200 => 4,
-                _ => 5,
-            };
-            if info.is_unhealthy() {
-                (
-                    format!("{} · {}", info.us_aqi, info.category()),
-                    "error",
-                    segs,
-                    true,
-                )
-            } else {
-                (
-                    format!("{} · {}", info.us_aqi, info.category()),
-                    "primary",
-                    segs,
-                    false,
-                )
-            }
-        } else if self.air_quality_error.is_some() {
-            ("Unavailable".to_owned(), "on_surface_variant", 0, false)
-        } else {
-            ("Checking…".to_owned(), "on_surface_variant", 0, false)
-        };
 
-        let (badge_bg, badge_fg) = if is_error {
-            ("error_container", "on_error_container")
-        } else if active_segments > 0 {
-            ("primary_container", "on_primary_container")
-        } else {
-            ("surface_container_high", "on_surface_variant")
-        };
-
-        let total_segments = 5;
-        let mut segments = Vec::with_capacity(total_segments);
-        for i in 0..total_segments {
-            let is_active = i < active_segments;
-            let bg = if is_active {
-                badge_color
-            } else {
-                "surface_container_highest"
-            };
-            segments.push(json!({
-                "kind": "container",
-                "style": {
-                    "flex_grow": 1.0,
-                    "height": 4.0,
-                    "corner_radius": 2.0,
-                    "background": bg
-                }
-            }));
-        }
-
-        json!({
-            "kind": "container",
-            "direction": "column",
-            "gap": 14.0,
-            "style": {
-                "padding": 14.0,
-                "corner_radius": 18.0,
-                "background": "surface_container"
-            },
-            "children": [
-                {
-                    "kind": "container",
-                    "direction": "row",
-                    "align_items": "center",
-                    "justify_content": "space_between",
-                    "children": [
-                        {
-                            "kind": "container",
-                            "direction": "row",
-                            "align_items": "center",
-                            "gap": 8.0,
-                            "children": [
-                                {
-                                    "kind": "container",
-                                    "direction": "row",
-                                    "align_items": "center",
-                                    "justify_content": "center",
-                                    "style": {
-                                        "width": 30.0,
-                                        "height": 30.0,
-                                        "corner_radius": 15.0,
-                                        "background": badge_bg
-                                    },
-                                    "children": [icon_node("temp_preferences_eco", 15.0, badge_fg)]
-                                },
-                                text_node("Air Quality", 13.0, true, "on_surface")
-                            ]
-                        },
-                        {
-                            "kind": "container",
-                            "style": {
-                                "padding": 6.0,
-                                "corner_radius": 8.0,
-                                "background": badge_bg
-                            },
-                            "children": [text_node(&status, 12.0, true, badge_fg)]
-                        }
-                    ]
-                },
-                {
-                    "kind": "container",
-                    "direction": "row",
-                    "gap": 4.0,
-                    "align_items": "center",
-                    "children": segments
-                }
-            ]
-        })
-    }
 
 }
 
@@ -1262,6 +1186,8 @@ struct DailyBlock {
     temperature_2m_min: Vec<f64>,
     #[serde(default)]
     weather_code: Vec<i32>,
+    #[serde(default)]
+    precipitation_probability_max: Vec<f64>,
 }
 
 fn parse_location(body: &str) -> Result<Location, String> {
@@ -1401,6 +1327,7 @@ fn parse_forecast(body: &str, unit: TemperatureUnit) -> Result<ParsedForecast, S
                     high: *high,
                     low: *low,
                     weather_code: *weather_code,
+                    precipitation_probability: block.precipitation_probability_max.get(index).copied(),
                 })
                 .collect()
         })
@@ -1419,6 +1346,7 @@ fn parse_forecast(body: &str, unit: TemperatureUnit) -> Result<ParsedForecast, S
 /// IP-based location modes never resolve a city name of their own -- only coordinates -- so
 /// this is the only free, always-available way to label "where this forecast is for" without
 /// adding a whole separate reverse-geocoding request.
+#[allow(dead_code)]
 fn location_label_from_timezone(timezone: &str) -> String {
     timezone
         .rsplit('/')
@@ -1573,41 +1501,25 @@ fn format_degrees(value: f64) -> String {
     format!("{value:.0}°")
 }
 
-fn text_node(content: &str, size: f32, bold: bool, color: &str) -> Value {
-    json!({
-        "kind": "text",
-        "content": content,
-        "font_size": size,
-        "bold": bold,
-        "style": { "color": color }
-    })
+fn text_node(content: impl Into<String>, size: f32, bold: bool, color: SemanticColorToken) -> TextBuilder {
+    text(content).font_size(size).bold(bold).style(style().color(color))
 }
 
-fn icon_node(name: &str, size: f32, color: &str) -> Value {
-    json!({
-        "kind": "icon",
-        "name": name,
-        "size": size,
-        "style": { "color": color }
-    })
+fn icon_node(name: impl Into<String>, size: f32, color: SemanticColorToken) -> IconBuilder {
+    icon(name).size(size).style(style().color(color))
 }
 
-fn section_label(label: &str) -> Value {
-    text_node(label, 11.0, true, "on_surface_variant")
+fn section_label(label: &str) -> TextBuilder {
+    text_node(label, 11.0, true, SemanticColorToken::OnSurfaceVariant)
 }
 
 #[cfg(target_arch = "wasm32")]
 mod guest {
     use super::{Event, WeatherState};
-    use std::cell::RefCell;
 
     use serde_json::Value;
-    use shilpo_ext_sdk::bindings::Guest;
-    use shilpo_ext_sdk::bindings::shilpo::extension::{events, http, location, types, view};
-
-    thread_local! {
-        static STATE: RefCell<WeatherState> = RefCell::new(WeatherState::default());
-    }
+    use shilpo_ext_sdk::bindings::shilpo::extension::{events, http, location, types};
+    use shilpo_ext_sdk::prelude::*;
 
     /// `ContributionSettingsChanged` carries the settings page's payload as an opaque
     /// `data-value`, not JSON directly -- the host encodes it as either raw bytes or a
@@ -1696,262 +1608,44 @@ mod guest {
         }
     }
 
-    fn parse_style(value: &Value) -> Option<view::ViewStyle> {
-        let color_token = |name: &str| -> Option<view::SemanticColorToken> {
-            use view::SemanticColorToken as T;
-            match name.replace('-', "_").as_str() {
-                "surface" => Some(T::Surface),
-                "on_surface" => Some(T::OnSurface),
-                "surface_dim" => Some(T::SurfaceDim),
-                "surface_bright" => Some(T::SurfaceBright),
-                "surface_container_lowest" => Some(T::SurfaceContainerLowest),
-                "surface_container_low" => Some(T::SurfaceContainerLow),
-                "surface_container" => Some(T::SurfaceContainer),
-                "surface_container_high" => Some(T::SurfaceContainerHigh),
-                "surface_container_highest" => Some(T::SurfaceContainerHighest),
-                "surface_variant" => Some(T::SurfaceVariant),
-                "on_surface_variant" => Some(T::OnSurfaceVariant),
-                "inverse_surface" => Some(T::InverseSurface),
-                "inverse_on_surface" => Some(T::InverseOnSurface),
-                "outline" => Some(T::Outline),
-                "outline_variant" => Some(T::OutlineVariant),
-                "shadow" => Some(T::Shadow),
-                "scrim" => Some(T::Scrim),
-                "surface_tint" => Some(T::SurfaceTint),
-                "primary" => Some(T::Primary),
-                "on_primary" => Some(T::OnPrimary),
-                "primary_container" => Some(T::PrimaryContainer),
-                "on_primary_container" => Some(T::OnPrimaryContainer),
-                "inverse_primary" => Some(T::InversePrimary),
-                "primary_fixed" => Some(T::PrimaryFixed),
-                "primary_fixed_dim" => Some(T::PrimaryFixedDim),
-                "on_primary_fixed" => Some(T::OnPrimaryFixed),
-                "on_primary_fixed_variant" => Some(T::OnPrimaryFixedVariant),
-                "secondary" => Some(T::Secondary),
-                "on_secondary" => Some(T::OnSecondary),
-                "secondary_container" => Some(T::SecondaryContainer),
-                "on_secondary_container" => Some(T::OnSecondaryContainer),
-                "secondary_fixed" => Some(T::SecondaryFixed),
-                "secondary_fixed_dim" => Some(T::SecondaryFixedDim),
-                "on_secondary_fixed" => Some(T::OnSecondaryFixed),
-                "on_secondary_fixed_variant" => Some(T::OnSecondaryFixedVariant),
-                "tertiary" => Some(T::Tertiary),
-                "on_tertiary" => Some(T::OnTertiary),
-                "tertiary_container" => Some(T::TertiaryContainer),
-                "on_tertiary_container" => Some(T::OnTertiaryContainer),
-                "tertiary_fixed" => Some(T::TertiaryFixed),
-                "tertiary_fixed_dim" => Some(T::TertiaryFixedDim),
-                "on_tertiary_fixed" => Some(T::OnTertiaryFixed),
-                "on_tertiary_fixed_variant" => Some(T::OnTertiaryFixedVariant),
-                "error" => Some(T::Error),
-                "on_error" => Some(T::OnError),
-                "error_container" => Some(T::ErrorContainer),
-                "on_error_container" => Some(T::OnErrorContainer),
-                _ => None,
-            }
-        };
-        let as_f32 = |key: &str| value.get(key).and_then(Value::as_f64).map(|v| v as f32);
-        Some(view::ViewStyle {
-            padding: as_f32("padding"),
-            margin: as_f32("margin"),
-            width: as_f32("width"),
-            height: as_f32("height"),
-            corner_radius: as_f32("corner_radius"),
-            opacity: as_f32("opacity"),
-            color: value.get("color").and_then(Value::as_str).and_then(color_token),
-            background: value
-                .get("background")
-                .and_then(Value::as_str)
-                .and_then(color_token),
-            flex_grow: as_f32("flex_grow"),
-            border_width: as_f32("border_width"),
-            border_color: value
-                .get("border_color")
-                .and_then(Value::as_str)
-                .and_then(color_token),
-            min_width: as_f32("min_width"),
-            max_width: as_f32("max_width"),
-            min_height: as_f32("min_height"),
-            max_height: as_f32("max_height"),
-            overflow: value.get("overflow").and_then(Value::as_str).and_then(|name| {
-                match name {
-                    "visible" => Some(view::Overflow::Visible),
-                    "hidden" => Some(view::Overflow::Hidden),
-                    "scroll" => Some(view::Overflow::Scroll),
-                    _ => None,
-                }
-            }),
-        })
-    }
-
-    fn parse_alignment(name: &str) -> Option<view::Alignment> {
-        match name {
-            "start" => Some(view::Alignment::Start),
-            "center" => Some(view::Alignment::Center),
-            "end" => Some(view::Alignment::End),
-            "stretch" => Some(view::Alignment::Stretch),
-            _ => None,
-        }
-    }
-
-    fn parse_justification(name: &str) -> Option<view::Justification> {
-        match name {
-            "start" => Some(view::Justification::Start),
-            "center" => Some(view::Justification::Center),
-            "end" => Some(view::Justification::End),
-            "space_between" | "space-between" => Some(view::Justification::SpaceBetween),
-            "space_around" | "space-around" => Some(view::Justification::SpaceAround),
-            _ => None,
-        }
-    }
-
-    /// `WeatherState::view()` builds a nested JSON tree with inline children; `view-tree` is a
-    /// flat arena addressed by index (`container-node.children: list<u32>`), so each node is
-    /// appended to `nodes` only after its own children have been (post-order), and the parent
-    /// stores their indices.
-    fn build_node(nodes: &mut Vec<view::ViewNode>, value: &Value) -> u32 {
-        let style = value.get("style").and_then(parse_style);
-        let node = match value.get("kind").and_then(Value::as_str) {
-            Some("container") => {
-                let children = value
-                    .get("children")
-                    .and_then(Value::as_array)
-                    .map(|items| items.iter().map(|child| build_node(nodes, child)).collect())
-                    .unwrap_or_default();
-                let direction = match value.get("direction").and_then(Value::as_str) {
-                    Some("column") => view::ContainerDirection::Column,
-                    Some("stack") => view::ContainerDirection::Stack,
-                    Some("grid") => view::ContainerDirection::Grid(
-                        value.get("columns").and_then(Value::as_u64).unwrap_or(2) as u16,
-                    ),
-                    _ => view::ContainerDirection::Row,
-                };
-                view::ViewNode::Container(view::ContainerNode {
-                    direction,
-                    children,
-                    style,
-                    gap: value.get("gap").and_then(Value::as_f64).map(|v| v as f32),
-                    align_items: value
-                        .get("align_items")
-                        .and_then(Value::as_str)
-                        .and_then(parse_alignment),
-                    justify_content: value
-                        .get("justify_content")
-                        .and_then(Value::as_str)
-                        .and_then(parse_justification),
-                    wrap: false,
-                    event_id: value
-                        .get("event_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                })
-            }
-            Some("text") => view::ViewNode::Text(view::TextNode {
-                content: value
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                font_size: value.get("font_size").and_then(Value::as_f64).map(|v| v as f32),
-                bold: value.get("bold").and_then(Value::as_bool),
-                style,
-            }),
-            Some("icon") => view::ViewNode::Icon(view::IconNode {
-                name: value
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                size: value.get("size").and_then(Value::as_f64).map(|v| v as f32),
-                style,
-            }),
-            Some("loading_indicator") => {
-                view::ViewNode::LoadingIndicator(view::LoadingIndicatorNode {
-                    size: value.get("size").and_then(Value::as_f64).map(|v| v as f32),
-                    color: None,
-                    style,
-                })
-            }
-            Some("icon_button") => view::ViewNode::IconButton(view::IconButtonNode {
-                icon_name: value
-                    .get("icon_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                event_id: value
-                    .get("event_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                style,
-            }),
-            Some("badge") => view::ViewNode::Badge(view::BadgeNode {
-                label: value
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                style,
-            }),
-            Some("progress") => view::ViewNode::Progress(view::ProgressNode {
-                value: value.get("value").and_then(Value::as_f64).map(|v| v as f32).unwrap_or(0.0),
-                style,
-            }),
-            Some("divider") => view::ViewNode::Divider,
-            _ => view::ViewNode::Spacer(view::SpacerNode { size: Some(0.0) }),
-        };
-        nodes.push(node);
-        (nodes.len() - 1) as u32
-    }
-
-    fn build_view_tree(value: &Value) -> view::ViewTree {
-        let mut nodes = Vec::new();
-        let root = build_node(&mut nodes, value.get("root").unwrap_or(value));
-        view::ViewTree { nodes, root }
-    }
-
-    struct WeatherExtension;
-
-    impl Guest for WeatherExtension {
-        fn activate(_activation: types::Activation) -> Result<(), types::Error> {
-            Ok(())
-        }
-
-        fn deactivate(_reason: types::DeactivateReason) -> Result<(), types::Error> {
-            Ok(())
-        }
-
-        fn on_event(event: events::ExtensionEvent) -> Result<(), types::Error> {
+    impl Extension for WeatherState {
+        fn on_event(&mut self, event: ExtensionEvent) -> Result<(), Error> {
             if let Some(event) = convert_event(event) {
-                let effects = STATE.with(|state| state.borrow_mut().handle_event(event));
+                let effects = self.handle_event(event);
                 apply_effects(effects);
             }
             Ok(())
         }
 
-        fn view(contribution_id: String) -> Result<Option<view::ViewTree>, types::Error> {
-            let value = match contribution_id.as_str() {
-                "bar" => STATE.with(|state| state.borrow().pill_view()),
-                "weather-menu" => STATE.with(|state| state.borrow().card_view()),
-                _ => return Ok(None),
-            };
-            Ok(Some(build_view_tree(&value)))
-        }
-
-        fn search(
-            _contribution_id: String,
-            _request: types::SearchRequest,
-        ) -> Result<Vec<types::SearchCandidate>, types::Error> {
-            Ok(Vec::new())
+        fn view(&mut self, contribution_id: &str) -> Result<Option<ViewTree>, Error> {
+            Ok(match contribution_id {
+                "bar" => Some(self.pill_view()),
+                "weather-menu" => Some(self.card_view()),
+                _ => None,
+            })
         }
     }
 
-    shilpo_ext_sdk::bindings::export!(WeatherExtension with_types_in shilpo_ext_sdk::bindings::generated);
+    export_extension!(WeatherState);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests assert on substrings of the rendered tree's `Debug` output rather than building
+    /// structural matchers for every shape -- exactly the shortcut `.to_string()` on a
+    /// `serde_json::Value` gave before the typed-builder migration, just spelled differently
+    /// now that `card_view()`/`pill_view()` return a real `ViewTree`.
+    trait DebugString {
+        fn debug_string(&self) -> String;
+    }
+
+    impl DebugString for ViewTree {
+        fn debug_string(&self) -> String {
+            format!("{self:?}")
+        }
+    }
 
     fn settings(location: &str) -> Event {
         Event::ContributionSettingsChanged {
@@ -2042,7 +1736,7 @@ mod tests {
         });
         let lookup_request = effects[2]["request_id"].as_str().unwrap().to_owned();
         assert!(lookup_request.starts_with(LOCATION_LOOKUP_REQUEST));
-        assert!(effects[2]["url"].as_str().unwrap().contains("bigdatacloud"));
+        assert!(effects[2]["url"].as_str().unwrap().contains("api-bdc.io"));
 
         state.handle_event(Event::HttpResponse {
             request_id: lookup_request,
@@ -2124,7 +1818,7 @@ mod tests {
         let geocode_request = effects[0]["request_id"].as_str().unwrap().to_owned();
         assert!(geocode_request.starts_with(GEOCODE_REQUEST));
         assert!(effects[0]["url"].as_str().unwrap().contains("Kolkata"));
-        assert!(state.pill_view().to_string().contains("loading_indicator"));
+        assert!(state.pill_view().debug_string().contains("LoadingIndicator"));
 
         let effects = state.handle_event(Event::HttpResponse {
             request_id: geocode_request,
@@ -2167,7 +1861,7 @@ mod tests {
             error: None,
         });
         assert_eq!(effects, vec![invalidate_bar()]);
-        let view = state.pill_view().to_string();
+        let view = state.pill_view().debug_string();
         assert!(view.contains("29°C"));
         assert!(view.contains("Clear"));
     }
@@ -2296,7 +1990,8 @@ mod tests {
                          "2026-08-26", "2026-08-27", "2026-08-28"],
                 "temperature_2m_max": [29.0, 28.0, 27.0, 26.0, 28.0, 29.0, 30.0],
                 "temperature_2m_min": [21.0, 21.0, 20.0, 19.0, 20.0, 21.0, 22.0],
-                "weather_code": [0, 1, 2, 3, 1, 0, 0]
+                "weather_code": [0, 1, 2, 3, 1, 0, 0],
+                "precipitation_probability_max": [15, 60, 40, 0, 20, 5, 0]
             }
         })
         .to_string()
@@ -2317,6 +2012,8 @@ mod tests {
         assert!(parsed.daily[0].is_today);
         assert_eq!(parsed.daily[1].label, "Sun");
         assert!(!parsed.daily[1].is_today);
+        assert_eq!(parsed.daily[0].precipitation_probability, Some(15.0));
+        assert_eq!(parsed.daily[1].precipitation_probability, Some(60.0));
 
         assert_eq!(parsed.snapshot.apparent_temperature, Some(31.0));
         assert_eq!(parsed.snapshot.humidity, Some(64.0));
@@ -2385,15 +2082,18 @@ mod tests {
             error: None,
         });
 
-        let card = state.card_view().to_string();
+        let card = state.card_view().debug_string();
         assert!(card.contains("29"));
         assert!(card.contains("HOURLY FORECAST"));
         assert!(card.contains(&format!("{DAILY_DAYS}-DAY FORECAST")));
         assert!(card.contains("HUMIDITY"));
         assert!(card.contains("WIND"));
-        assert!(card.contains("Air Quality"));
+        assert!(card.contains("AQI"));
         assert!(card.contains("Unhealthy"));
         assert!(card.contains("UPDATED JUST NOW"));
+        // Today's fixture precipitation chance (15%) should render in the daily row; the
+        // fourth day's 0% chance should not add a precipitation indicator at all.
+        assert!(card.contains("15%"));
     }
 
     #[test]
@@ -2415,7 +2115,8 @@ mod tests {
             body: forecast_body_with_hourly_and_daily(),
             error: None,
         });
-        let card = state.card_view().to_string();
+        assert_eq!(state.location_label().as_deref(), Some("Paris"));
+        let card = state.card_view().debug_string();
         assert!(card.contains("Paris"));
     }
 
@@ -2437,7 +2138,7 @@ mod tests {
             error: None,
         });
         assert_eq!(state.location_label().as_deref(), Some("Kolkata"));
-        let card = state.card_view().to_string();
+        let card = state.card_view().debug_string();
         assert!(card.contains("Kolkata"));
     }
 
@@ -2448,14 +2149,14 @@ mod tests {
             contribution_id: "bar".into(),
             settings: json!({ "location_mode": "manual" }),
         });
-        let card = state.card_view().to_string();
+        let card = state.card_view().debug_string();
         assert!(card.contains("Set a weather location"));
         assert!(card.contains("Add one in the Weather settings."));
-        assert!(card.contains("\"event_id\":\"refresh\""));
+        assert!(card.contains("event-id: \"refresh\""));
     }
 
     /// A card that grows the moment its independent, slightly-slower air-quality request
-    /// resolves reads as broken rather than "still loading" -- the air-quality section must
+    /// resolves reads as broken rather than "still loading" -- the air-quality badge must
     /// keep the exact same shape whether that data has arrived, failed, or is still in
     /// flight, so opening the card is never followed by a surprise resize.
     #[test]
@@ -2463,8 +2164,8 @@ mod tests {
         let state = state_with_forecast_loaded();
         assert!(state.air_quality.is_none());
         assert!(state.air_quality_error.is_none());
-        let card = state.card_view().to_string();
-        assert!(card.contains("Air Quality"));
+        let card = state.card_view().debug_string();
+        assert!(card.contains("AQI"));
         assert!(card.contains("Checking…"));
     }
 
@@ -2472,21 +2173,21 @@ mod tests {
     fn pill_recolors_as_a_matched_pair_while_the_menu_is_open() {
         let mut state = state_with_forecast_loaded();
 
-        let closed = state.pill_view().to_string();
-        assert!(closed.contains("on_surface"));
-        assert!(!closed.contains("secondary_container"));
+        let closed = state.pill_view().debug_string();
+        assert!(closed.contains("OnSurface"));
+        assert!(!closed.contains("SecondaryContainer"));
 
         state.handle_event(Event::BarMenuOpened {
             contribution_id: "weather-menu".into(),
         });
-        let open = state.pill_view().to_string();
-        assert!(open.contains("on_secondary_container"));
-        assert!(open.contains("\"background\":\"secondary_container\""));
+        let open = state.pill_view().debug_string();
+        assert!(open.contains("OnSecondaryContainer"));
+        assert!(open.contains("Solid(SemanticColorToken::SecondaryContainer)"));
 
         state.handle_event(Event::BarMenuClosed {
             contribution_id: "weather-menu".into(),
         });
-        let closed_again = state.pill_view().to_string();
-        assert!(!closed_again.contains("secondary_container"));
+        let closed_again = state.pill_view().debug_string();
+        assert!(!closed_again.contains("SecondaryContainer"));
     }
 }
