@@ -3,6 +3,29 @@ use std::path::PathBuf;
 use tempfile::tempdir;
 
 use shilpo_registry_generator::*;
+use shilpo_registry_contract::{RegistryIndex, generate_signing_key, sign_registry_index};
+
+#[test]
+fn signed_index_verification_is_pinned_to_the_expected_root_key() {
+    let (private_key, public_key) = generate_signing_key().unwrap();
+    let signed = sign_registry_index(
+        RegistryIndex {
+            schema_version: 1,
+            source_id: "shilpo".into(),
+            generated_at: "2026-08-23T00:00:00Z".into(),
+            counter: 1,
+            releases: Vec::new(),
+        },
+        &private_key,
+    )
+    .unwrap();
+
+    verify_signed_index(&signed, "shilpo", &public_key).unwrap();
+
+    let (_, wrong_public_key) = generate_signing_key().unwrap();
+    let error = verify_signed_index(&signed, "shilpo", &wrong_public_key).unwrap_err();
+    assert!(error.contains("pinned key"), "unexpected error: {error}");
+}
 
 #[test]
 fn test_real_extensions_directory_validates() {

@@ -131,6 +131,18 @@ enum Commands {
         #[arg(long, default_value = "index.json")]
         output: PathBuf,
     },
+
+    /// Verifies a signed index against the public root key pinned by clients
+    VerifyIndex {
+        #[arg(long, default_value = "index.json")]
+        index: PathBuf,
+
+        #[arg(long, default_value = shilpo_registry_contract::OFFICIAL_SOURCE_ID)]
+        source_id: String,
+
+        #[arg(long, default_value = shilpo_registry_contract::OFFICIAL_ROOT_PUBLIC_KEY)]
+        root_public_key: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -337,6 +349,39 @@ fn main() -> ExitCode {
                 Err(err) => {
                     eprintln!("❌ Signing error: {err}");
                     return ExitCode::FAILURE;
+                }
+            }
+        }
+        Commands::VerifyIndex {
+            index,
+            source_id,
+            root_public_key,
+        } => {
+            let bytes = match fs::read(&index) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    eprintln!("❌ Failed to read signed index '{}': {err}", index.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let signed = match serde_json::from_slice(&bytes) {
+                Ok(signed) => signed,
+                Err(err) => {
+                    eprintln!("❌ Failed to parse signed index '{}': {err}", index.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            match generator::verify_signed_index(&signed, &source_id, &root_public_key) {
+                Ok(()) => {
+                    println!(
+                        "✅ Signed index '{}' verifies against the pinned root key.",
+                        index.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("❌ Signed index verification failed: {err}");
+                    ExitCode::FAILURE
                 }
             }
         }

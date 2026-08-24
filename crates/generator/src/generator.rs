@@ -545,6 +545,30 @@ pub fn sign_index_and_packages(
         .map_err(|err| format!("failed to sign registry index: {err}"))
 }
 
+/// Verifies the complete signed index against the root key that clients pin.
+///
+/// Publishers call this immediately after signing and before creating any
+/// externally visible release or registry pull request. This catches a stale
+/// or incorrect protected-environment secret without weakening client trust.
+pub fn verify_signed_index(
+    signed: &shilpo_registry_contract::SignedRegistryIndex,
+    source_id: &str,
+    root_public_key: &str,
+) -> Result<(), String> {
+    use shilpo_registry_contract::{RegistrySource, verify_registry_index};
+
+    let source = RegistrySource {
+        id: source_id.to_owned(),
+        name: source_id.to_owned(),
+        index_url: String::new(),
+        root_public_key: root_public_key.to_owned(),
+        official: source_id == shilpo_registry_contract::OFFICIAL_SOURCE_ID,
+        enabled: true,
+    };
+    verify_registry_index(&source, signed)
+        .map_err(|err| format!("signed index does not verify against the pinned key: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
